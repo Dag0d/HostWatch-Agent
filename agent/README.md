@@ -135,6 +135,7 @@ sensor.hostwatch_<node_name>_fs_root_total_bytes
 sensor.hostwatch_<node_name>_fs_root_used_bytes
 sensor.hostwatch_<node_name>_fs_root_available_bytes
 sensor.hostwatch_<node_name>_uptime_seconds
+sensor.hostwatch_<node_name>_boot_time
 sensor.hostwatch_<node_name>_apt_upgradable_count
 sensor.hostwatch_<node_name>_apt_last_checked
 sensor.hostwatch_<node_name>_vpn_reconnects_today

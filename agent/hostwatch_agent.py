@@ -34,7 +34,7 @@ from typing import Any
 from urllib import error, request
 from urllib.parse import quote, urlparse
 
-AGENT_VERSION = "2026.7.2"
+AGENT_VERSION = "2026.12.0"
 DEFAULT_CONFIG_PATH = Path(os.environ.get("HOSTWATCH_CONFIG_PATH", "/etc/hostwatch/agent.json"))
 DEFAULT_STATE_PATH = Path(os.environ.get("HOSTWATCH_STATE_PATH", str(DEFAULT_CONFIG_PATH.with_suffix(".state.json"))))
 DEFAULT_SERVICE_NAME = os.environ.get("HOSTWATCH_SERVICE_NAME", "hostwatch-agent.service")
@@ -440,6 +440,7 @@ class SystemMetricsCollector:
         self._previous_cpu: tuple[int, int] | None = None
         self._apt_cache_checked_at = 0.0
         self._apt_cache_count: int | None = None
+        self._boot_time = self._read_boot_time()
 
     def collect(self) -> dict[str, Any]:
         platform = detect_platform(self.config)
@@ -450,6 +451,7 @@ class SystemMetricsCollector:
             "temperature": self._collect_temperature(),
             "updates": self._collect_updates(platform["capabilities"]["apt"]),
             "uptime_seconds": self._collect_uptime(),
+            "boot_time": self._boot_time,
             "bootloader": self._collect_bootloader(platform["capabilities"]["raspberryPiBootloader"]),
         }
         vpn_recovery = self._vpn_recovery.metrics_payload()
@@ -478,6 +480,18 @@ class SystemMetricsCollector:
             "load_15m": round(load15, 2),
             "cores": os.cpu_count() or 1,
         }
+
+    @staticmethod
+    def _read_boot_time() -> str | None:
+        """Read the kernel's boot timestamp once per agent process."""
+        try:
+            with Path("/proc/stat").open("r", encoding="utf8") as handle:
+                for line in handle:
+                    if line.startswith("btime "):
+                        return iso_timestamp(int(line.removeprefix("btime ")))
+        except (OSError, ValueError):
+            return None
+        return None
 
     def _collect_memory(self) -> dict[str, Any]:
         meminfo: dict[str, int] = {}

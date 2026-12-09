@@ -34,7 +34,7 @@ from typing import Any
 from urllib import error, request
 from urllib.parse import quote, urlparse
 
-AGENT_VERSION = "2026.12.1"
+AGENT_VERSION = "2026.12.2"
 DEFAULT_CONFIG_PATH = Path(os.environ.get("HOSTWATCH_CONFIG_PATH", "/etc/hostwatch/agent.json"))
 DEFAULT_STATE_PATH = Path(os.environ.get("HOSTWATCH_STATE_PATH", str(DEFAULT_CONFIG_PATH.with_suffix(".state.json"))))
 DEFAULT_SERVICE_NAME = os.environ.get("HOSTWATCH_SERVICE_NAME", "hostwatch-agent.service")
@@ -51,7 +51,7 @@ VPN_RECOVERY_FAILURE_THRESHOLD = max(1, int(os.environ.get("HOSTWATCH_VPN_RECOVE
 VPN_RECOVERY_COOLDOWN_SECONDS = int(os.environ.get("HOSTWATCH_VPN_RECOVERY_COOLDOWN_SECONDS", "45"))
 VPN_INTERNET_DOWN_RECHECK_SECONDS = int(os.environ.get("HOSTWATCH_VPN_INTERNET_DOWN_RECHECK_SECONDS", "300"))
 VPN_RECOVERY_HISTORY_LIMIT = int(os.environ.get("HOSTWATCH_VPN_RECOVERY_HISTORY_LIMIT", "3"))
-DEFAULT_INTERNET_HEALTH_HOST = os.environ.get("HOSTWATCH_INTERNET_HEALTH_HOST")
+DEFAULT_INTERNET_HEALTH_HOST = os.environ.get("HOSTWATCH_INTERNET_HEALTH_HOST", "8.8.8.8") or None
 RPI_NOTES_URL_TEMPLATE = "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/refs/heads/master/firmware-{chip}/release-notes.md"
 RPI_EEPROM_TARBALL_URL = "https://github.com/raspberrypi/rpi-eeprom/archive/refs/heads/master.tar.gz"
 RPI_EEPROM_DEST_ROOT = Path("/lib/firmware/raspberrypi")
@@ -911,7 +911,7 @@ def normalize_agent_config(config: AgentConfig) -> AgentConfig:
     vpn_type = normalize_choice_value(config.vpn_type, ("wireguard", "openvpn"), None)
     vpn_name = normalize_optional_text(config.vpn_name)
     vpn_health_host = normalize_optional_text(config.vpn_health_host)
-    internet_health_host = normalize_optional_text(config.internet_health_host)
+    internet_health_host = normalize_optional_text(config.internet_health_host) or DEFAULT_INTERNET_HEALTH_HOST
     vpn_retries_before_reboot = max(0, parse_int_value(config.vpn_retries_before_reboot, 0))
     vpn_max_reboots_per_day = max(0, parse_int_value(config.vpn_max_reboots_per_day, 1))
     if temperature_source != "path":
@@ -3863,7 +3863,7 @@ def edit_config_field(config: AgentConfig, key: str, *, guided: bool) -> AgentCo
         updated, message = apply_config_field_value(
             config,
             key,
-            prompt_text("Internet health host or IP address (optional)", config.internet_health_host or ""),
+            prompt_text("Internet health host or IP address", config.internet_health_host or ""),
         )
         if message and not guided:
             print(message)

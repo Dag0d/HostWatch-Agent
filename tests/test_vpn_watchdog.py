@@ -184,7 +184,7 @@ class VpnWatchdogTests(unittest.TestCase):
         self.assertEqual(data["tunnel_start_result"], "completed")
         self.assertIsNone(data["internet_ok_without_vpn"])
 
-    def test_no_default_uplink_address_and_no_unchecked_reboot(self):
+    def test_missing_uplink_target_skips_probe_and_blocks_reboot(self):
         config = vpn_config(internet_health_host=None, vpn_retries_before_reboot=1)
         with (
             patch.object(agent, "read_wireguard_endpoint", return_value=None),
@@ -195,7 +195,8 @@ class VpnWatchdogTests(unittest.TestCase):
         ping.assert_not_called()
         self.assertEqual(command.call_count, 2)
         self.assertIsNone(data["internet_ok_without_vpn"])
-        self.assertIn("internet_health_host", dict(agent.validate_agent_config_details(config)))
+        with patch.object(agent, "DEFAULT_INTERNET_HEALTH_HOST", None):
+            self.assertIn("internet_health_host", dict(agent.validate_agent_config_details(config)))
 
     def test_shutdown_mid_diagnosis_still_starts_tunnel(self):
         def stop_or_start(command, _message, **_kwargs):
@@ -224,15 +225,22 @@ class VpnWatchdogTests(unittest.TestCase):
             "nodeName": "example-node", "nodeUid": "example-id", "connectionStyle": "vpn",
             "vpnType": "wireguard", "vpnName": "wg-test", "vpnHealthHost": "192.0.2.1",
         }), encoding="utf-8")
-        with patch.object(agent, "DEFAULT_CONFIG_PATH", path), patch.object(agent, "DEFAULT_INTERNET_HEALTH_HOST", None):
+        with patch.object(agent, "DEFAULT_CONFIG_PATH", path), patch.object(agent, "DEFAULT_INTERNET_HEALTH_HOST", "8.8.8.8"):
             config = agent.load_config()
             self.assertEqual(config.vpn_probe_interval_seconds, 30)
             self.assertEqual(config.vpn_startup_grace_seconds, 60)
             self.assertEqual(config.vpn_failure_threshold, 3)
-            self.assertIsNone(config.internet_health_host)
+            self.assertEqual(config.internet_health_host, "8.8.8.8")
             config, _ = agent.apply_config_field_value(config, "vpn_probe_interval_seconds", 15)
             agent.save_config(config)
             self.assertEqual(agent.load_config().vpn_probe_interval_seconds, 15)
+
+    def test_empty_uplink_target_falls_back_but_explicit_target_is_preserved(self):
+        with patch.object(agent, "DEFAULT_INTERNET_HEALTH_HOST", "8.8.8.8"):
+            for value, expected in ((None, "8.8.8.8"), ("", "8.8.8.8"), ("198.51.100.1", "198.51.100.1")):
+                with self.subTest(value=value):
+                    config = agent.normalize_agent_config(vpn_config(internet_health_host=value))
+                    self.assertEqual(config.internet_health_host, expected)
 
     def test_old_history_hides_webhook_and_does_not_claim_endpoint_change(self):
         rendered = agent.format_vpn_recovery_history([{

@@ -44,10 +44,10 @@ jobs:
 
       - name: Write release notes
         shell: bash
+        env:
+          RELEASE_NOTES: ${{ github.event.release.body }}
         run: |
-          cat > release-notes.md <<'EOF'
-          ${{ github.event.release.body }}
-          EOF
+          printf '%s\n' "$RELEASE_NOTES" > release-notes.md
 
       - name: Build agent release assets
         shell: bash

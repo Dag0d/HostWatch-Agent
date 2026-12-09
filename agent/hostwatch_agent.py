@@ -34,7 +34,7 @@ from typing import Any
 from urllib import error, request
 from urllib.parse import quote, urlparse
 
-AGENT_VERSION = "2026.12.0"
+AGENT_VERSION = "2026.12.1"
 DEFAULT_CONFIG_PATH = Path(os.environ.get("HOSTWATCH_CONFIG_PATH", "/etc/hostwatch/agent.json"))
 DEFAULT_STATE_PATH = Path(os.environ.get("HOSTWATCH_STATE_PATH", str(DEFAULT_CONFIG_PATH.with_suffix(".state.json"))))
 DEFAULT_SERVICE_NAME = os.environ.get("HOSTWATCH_SERVICE_NAME", "hostwatch-agent.service")
@@ -45,11 +45,13 @@ COMMAND_POLL_INTERVAL_SECONDS = int(os.environ.get("HOSTWATCH_COMMAND_POLL_INTER
 PAIRING_TIMEOUT_SECONDS = 300
 BOOTLOADER_CHECK_INTERVAL_SECONDS = 7 * 24 * 60 * 60
 APT_UPDATE_FRESH_SECONDS = 30 * 60
-VPN_RECOVERY_FAILURE_THRESHOLD = int(os.environ.get("HOSTWATCH_VPN_RECOVERY_FAILURE_THRESHOLD", "3"))
+VPN_PROBE_INTERVAL_SECONDS = 30
+VPN_STARTUP_GRACE_SECONDS = 60
+VPN_RECOVERY_FAILURE_THRESHOLD = max(1, int(os.environ.get("HOSTWATCH_VPN_RECOVERY_FAILURE_THRESHOLD", "3")))
 VPN_RECOVERY_COOLDOWN_SECONDS = int(os.environ.get("HOSTWATCH_VPN_RECOVERY_COOLDOWN_SECONDS", "45"))
 VPN_INTERNET_DOWN_RECHECK_SECONDS = int(os.environ.get("HOSTWATCH_VPN_INTERNET_DOWN_RECHECK_SECONDS", "300"))
 VPN_RECOVERY_HISTORY_LIMIT = int(os.environ.get("HOSTWATCH_VPN_RECOVERY_HISTORY_LIMIT", "3"))
-DEFAULT_INTERNET_HEALTH_HOST = os.environ.get("HOSTWATCH_INTERNET_HEALTH_HOST", "8.8.8.8")
+DEFAULT_INTERNET_HEALTH_HOST = os.environ.get("HOSTWATCH_INTERNET_HEALTH_HOST")
 RPI_NOTES_URL_TEMPLATE = "https://raw.githubusercontent.com/raspberrypi/rpi-eeprom/refs/heads/master/firmware-{chip}/release-notes.md"
 RPI_EEPROM_TARBALL_URL = "https://github.com/raspberrypi/rpi-eeprom/archive/refs/heads/master.tar.gz"
 RPI_EEPROM_DEST_ROOT = Path("/lib/firmware/raspberrypi")
@@ -102,6 +104,10 @@ class AgentConfig:
     vpn_type: str | None = None
     vpn_name: str | None = None
     vpn_health_host: str | None = None
+    vpn_health_interface: str | None = None
+    vpn_probe_interval_seconds: int = VPN_PROBE_INTERVAL_SECONDS
+    vpn_startup_grace_seconds: int = VPN_STARTUP_GRACE_SECONDS
+    vpn_failure_threshold: int = VPN_RECOVERY_FAILURE_THRESHOLD
     internet_health_host: str | None = DEFAULT_INTERNET_HEALTH_HOST
     vpn_retries_before_reboot: int = 0
     vpn_max_reboots_per_day: int = 1
@@ -135,6 +141,7 @@ class PairingSession:
 class AgentStateStore:
     def __init__(self) -> None:
         self.path = DEFAULT_STATE_PATH
+        self._lock = threading.Lock()
         self._data = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -146,13 +153,15 @@ class AgentStateStore:
             return {}
 
     def get(self, key: str, default: Any = None) -> Any:
-        return self._data.get(key, default)
+        with self._lock:
+            return self._data.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
-        self._data[key] = value
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._data, indent=2), encoding="utf8")
-        os.chmod(self.path, 0o600)
+        with self._lock:
+            self._data[key] = value
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self._data, indent=2), encoding="utf8")
+            os.chmod(self.path, 0o600)
 
 
 class CommandOutputStore:
@@ -211,14 +220,15 @@ class CommandOutputStore:
 
 
 class VpnRecoveryManager:
-    """Track HA connectivity and optionally recover a configured VPN tunnel."""
+    """Monitor the configured VPN path independently of HA connectivity."""
 
     def __init__(self, config: AgentConfig, state: AgentStateStore) -> None:
         self.config = config
         self._state = state
         self._consecutive_failures = 0
         self._reconnect_attempts_since_success = 0
-        self._last_recovery_attempt_at = 0.0
+        self._next_probe_at = time.monotonic() + config.vpn_startup_grace_seconds
+        self._next_recovery_at = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -229,147 +239,126 @@ class VpnRecoveryManager:
             and bool(self.config.vpn_health_host)
         )
 
-    def record_success(self) -> None:
-        if not self.enabled:
-            return
+    def _record_healthy(self) -> None:
         self._consecutive_failures = 0
         self._reconnect_attempts_since_success = 0
         self._mark_last_pending_entry_recovered()
 
-    def record_failure(self, kind: str, exc: Exception) -> None:
+    def check_due(self) -> None:
         if not self.enabled or SHUTDOWN_EVENT.is_set():
             return
+        now = time.monotonic()
+        if now < self._next_probe_at:
+            return
+        if not shutil.which("ping"):
+            LOGGER.warning("VPN watchdog cannot run: ping is not installed")
+            self._next_probe_at = now + max(self.config.vpn_probe_interval_seconds, 300)
+            return
+        interface = self.config.vpn_name if self.config.vpn_type == "wireguard" else self.config.vpn_health_interface
+        if not interface:
+            LOGGER.warning("VPN watchdog requires vpnHealthInterface for OpenVPN")
+            self._next_probe_at = now + max(self.config.vpn_probe_interval_seconds, 300)
+            return
+        self._next_probe_at = now + self.config.vpn_probe_interval_seconds
+        if ping_host(self.config.vpn_health_host, interface=interface):
+            self._record_healthy()
+            return
         self._consecutive_failures += 1
-        if self._consecutive_failures < VPN_RECOVERY_FAILURE_THRESHOLD:
+        if self._consecutive_failures < self.config.vpn_failure_threshold or now < self._next_recovery_at:
             return
-        now = time.time()
-        payload = self._current_payload(now)
-        last_diagnosis_at = parse_iso_timestamp(str(payload.get("last_diagnosis_at") or ""))
-        connectivity_state = str(payload.get("connectivity_state") or "unknown")
-        if connectivity_state == "internet_down" and last_diagnosis_at and now - last_diagnosis_at < VPN_INTERNET_DOWN_RECHECK_SECONDS:
+        if SHUTDOWN_EVENT.is_set():
             return
-        if connectivity_state != "internet_down" and self._last_recovery_attempt_at and now - self._last_recovery_attempt_at < VPN_RECOVERY_COOLDOWN_SECONDS:
-            return
-        self._last_recovery_attempt_at = now
         self._consecutive_failures = 0
-        self._attempt_recovery(kind, exc)
+        delay = self._attempt_recovery(interface)
+        now = time.monotonic()
+        self._next_recovery_at = now + delay
+        self._next_probe_at = now + self.config.vpn_probe_interval_seconds
+
+    def run(self) -> None:
+        """Check the tunnel even while the agent is busy with HA or maintenance."""
+        while not SHUTDOWN_EVENT.is_set():
+            try:
+                self.check_due()
+            except OSError:
+                LOGGER.exception("VPN watchdog check failed")
+                self._next_probe_at = time.monotonic() + self.config.vpn_probe_interval_seconds
+            SHUTDOWN_EVENT.wait(max(0.1, self._next_probe_at - time.monotonic()))
 
     def metrics_payload(self) -> dict[str, Any] | None:
         if not self.enabled:
             return None
-        existing = self._state.get("vpn_recovery", {})
         payload = self._current_payload(time.time())
-        if payload != existing:
-            self._state.set("vpn_recovery", payload)
-        if not isinstance(payload, dict):
-            return None
         return {
             "reconnects_today": payload.get("reconnects_today", 0),
             "last_reconnect_at": payload.get("last_reconnect_at"),
         }
 
-    def _attempt_recovery(self, kind: str, exc: Exception) -> None:
+    def _attempt_recovery(self, interface: str) -> int:
         now = time.time()
         payload = self._current_payload(now)
         payload["last_diagnosis_at"] = iso_timestamp(now)
-        health_host = self.config.vpn_health_host
-        if not health_host:
-            return
         history_entry: dict[str, Any] = {
             "started_at": iso_timestamp(now),
-            "request_kind": kind,
-            "request_error": str(exc),
+            "trigger": "vpn_health_probe",
             "vpn_type": self.config.vpn_type,
             "vpn_name": self.config.vpn_name,
-            "vpn_health_host": health_host,
-            "internet_health_host": self.config.internet_health_host or DEFAULT_INTERNET_HEALTH_HOST,
-            "ha_host": ha_url_hostname(self.config.ha_url),
-            "ha_host_ips_before": resolve_host_ips(ha_url_hostname(self.config.ha_url)),
+            "vpn_health_interface": interface,
+            "vpn_health_host": self.config.vpn_health_host,
+            "vpn_health_ok": False,
+            "internet_health_host": self.config.internet_health_host,
         }
-        if ping_host(health_host):
-            history_entry["vpn_health_ok"] = True
-            history_entry["action"] = "skip_vpn_health_reachable"
-            history_entry["ended_at"] = iso_timestamp(time.time())
-            payload["connectivity_state"] = "ha_failed"
-            self._state.set("vpn_recovery", payload)
-            self._append_history_entry(history_entry)
-            LOGGER.warning(
-                "HA connectivity failed via %s (%s), but VPN health host %s is reachable; skipping VPN recovery",
-                kind,
-                exc,
-                health_host,
-            )
-            return
-
-        history_entry["vpn_health_ok"] = False
         diagnostic = test_internet_without_vpn(self.config)
         history_entry.update(diagnostic)
-        history_entry["ha_host_ips_after"] = resolve_host_ips(ha_url_hostname(self.config.ha_url))
-        if not diagnostic.get("internet_ok_without_vpn"):
-            history_entry["action"] = "skip_internet_down"
-            history_entry["ended_at"] = iso_timestamp(time.time())
-            payload["connectivity_state"] = "internet_down"
-            self._state.set("vpn_recovery", payload)
-            self._append_history_entry(history_entry)
-            LOGGER.warning(
-                "HA connectivity failed via %s (%s) and internet host %s is unreachable without the tunnel; skipping VPN recovery for now",
-                kind,
-                exc,
-                self.config.internet_health_host,
-            )
-            return
-
-        if self.config.vpn_retries_before_reboot > 0 and self._reconnect_attempts_since_success >= self.config.vpn_retries_before_reboot:
-            self._maybe_reboot_after_failed_retries(kind, exc, history_entry)
-            return
-
-        payload["connectivity_state"] = "vpn_suspect"
-        payload["last_reconnect_at"] = iso_timestamp(now)
-        payload["reconnects_today"] = int(payload.get("reconnects_today", 0)) + 1
+        started = diagnostic["tunnel_start_result"] == "completed"
+        healthy = started and ping_host(self.config.vpn_health_host, interface=interface)
+        history_entry["vpn_health_ok_after"] = healthy if started else None
+        uplink = diagnostic["internet_ok_without_vpn"]
+        cycled = diagnostic["tunnel_stop_result"] == "completed"
+        if cycled and (uplink is True or healthy):
+            payload["last_reconnect_at"] = iso_timestamp(now)
+            payload["reconnects_today"] = int(payload.get("reconnects_today", 0)) + 1
+        if healthy:
+            self._record_healthy()
+            history_entry["vpn_recovered_at"] = iso_timestamp(time.time())
+        payload["connectivity_state"] = "vpn_healthy" if healthy else "vpn_unreachable"
         self._state.set("vpn_recovery", payload)
-        self._reconnect_attempts_since_success += 1
-        history_entry["action"] = "tunnel_down_up"
+        if not cycled and healthy:
+            history_entry["action"] = "tunnel_started"
+        elif not cycled:
+            history_entry["action"] = "tunnel_stop_failed"
+        elif not started:
+            history_entry["action"] = "tunnel_start_failed"
+        else:
+            history_entry["action"] = "tunnel_down_up"
+        if cycled and uplink is True and not healthy:
+            retries = self.config.vpn_retries_before_reboot
+            if retries > 0 and self._reconnect_attempts_since_success >= retries and not SHUTDOWN_EVENT.is_set():
+                self._maybe_reboot_after_failed_retries(history_entry)
+            self._reconnect_attempts_since_success += 1
         history_entry["ended_at"] = iso_timestamp(time.time())
-        self._append_history_entry(history_entry, pending_recovery=True)
-        LOGGER.warning(
-            "HA connectivity failed via %s (%s). VPN health host %s is unreachable, but internet without the tunnel works. A VPN reconnect cycle was attempted for %s '%s'",
-            kind,
-            exc,
-            health_host,
-            self.config.vpn_type,
-            self.config.vpn_name,
-        )
+        self._append_history_entry(history_entry, pending_recovery=not healthy)
+        LOGGER.log(logging.INFO if healthy else logging.WARNING,
+                   "VPN watchdog: action=%s, uplink=%s, tunnel reachable after=%s",
+                   history_entry["action"], format_bool(uplink), format_bool(history_entry["vpn_health_ok_after"]))
+        return VPN_RECOVERY_COOLDOWN_SECONDS if healthy or uplink is True else VPN_INTERNET_DOWN_RECHECK_SECONDS
 
-    def _maybe_reboot_after_failed_retries(self, kind: str, exc: Exception, history_entry: dict[str, Any]) -> None:
+    def _maybe_reboot_after_failed_retries(self, history_entry: dict[str, Any]) -> None:
         now = time.time()
         payload = self._current_payload(now)
         if self.config.vpn_max_reboots_per_day > 0 and int(payload.get("auto_reboots_today", 0)) >= self.config.vpn_max_reboots_per_day:
-            history_entry["action"] = "skip_reboot_limit_reached"
-            history_entry["ended_at"] = iso_timestamp(time.time())
-            self._append_history_entry(history_entry)
-            LOGGER.warning(
-                "HA connectivity still failed via %s (%s), but the daily auto-reboot limit has been reached",
-                kind,
-                exc,
-            )
+            history_entry["reboot_result"] = "daily_limit_reached"
+            LOGGER.warning("VPN still unreachable, but the daily auto-reboot limit has been reached")
             return
-        LOGGER.warning(
-            "HA connectivity still failed after %s VPN reconnect attempt(s); rebooting the node",
-            self._reconnect_attempts_since_success,
-        )
+        LOGGER.warning("VPN still unreachable after repeated reconnect attempts; rebooting the node")
         result = run_power_command(privileged_command(["systemctl", "reboot", "--no-block"]), "Automatic reboot triggered")
-        history_entry["action"] = "reboot"
         history_entry["reboot_result"] = result["status"]
         history_entry["reboot_message"] = result["message"].strip()
-        history_entry["ended_at"] = iso_timestamp(time.time())
         if result["status"] == "completed":
             payload["last_auto_reboot_at"] = iso_timestamp(now)
             payload["auto_reboots_today"] = int(payload.get("auto_reboots_today", 0)) + 1
             self._state.set("vpn_recovery", payload)
-            self._append_history_entry(history_entry, pending_recovery=True)
             SHUTDOWN_EVENT.set()
         else:
-            self._append_history_entry(history_entry)
             LOGGER.warning("Automatic reboot failed: %s", result["message"].strip())
 
     def _current_payload(self, now: float) -> dict[str, Any]:
@@ -404,9 +393,12 @@ class VpnRecoveryManager:
         updated = False
         recovered_at = iso_timestamp(time.time())
         for item in history:
-            if not isinstance(item, dict) or item.get("id") != pending_id:
+            if not isinstance(item, dict) or item.get("id") != pending_id or item.get("trigger") != "vpn_health_probe":
                 continue
-            item["recovered_at"] = recovered_at
+            history = [
+                {**entry, "vpn_recovered_at": recovered_at} if entry is item else entry
+                for entry in history
+            ]
             updated = True
             break
         if updated:
@@ -450,7 +442,6 @@ class SystemMetricsCollector:
             "filesystem": self._collect_filesystem(),
             "temperature": self._collect_temperature(),
             "updates": self._collect_updates(platform["capabilities"]["apt"]),
-            "uptime_seconds": self._collect_uptime(),
             "boot_time": self._boot_time,
             "bootloader": self._collect_bootloader(platform["capabilities"]["raspberryPiBootloader"]),
         }
@@ -628,10 +619,6 @@ class SystemMetricsCollector:
             self._state.set("apt_update", payload)
         return payload
 
-    def _collect_uptime(self) -> float:
-        with Path("/proc/uptime").open("r", encoding="utf8") as handle:
-            return round(float(handle.read().split()[0]), 2)
-
     def _collect_bootloader(self, bootloader_supported: bool) -> dict[str, Any]:
         if not bootloader_supported:
             return {"supported": False, "status": None, "checked_at": None}
@@ -742,6 +729,10 @@ class PairingServer:
                         vpn_type=outer.config.vpn_type,
                         vpn_name=outer.config.vpn_name,
                         vpn_health_host=outer.config.vpn_health_host,
+                        vpn_health_interface=outer.config.vpn_health_interface,
+                        vpn_probe_interval_seconds=outer.config.vpn_probe_interval_seconds,
+                        vpn_startup_grace_seconds=outer.config.vpn_startup_grace_seconds,
+                        vpn_failure_threshold=outer.config.vpn_failure_threshold,
                         internet_health_host=outer.config.internet_health_host,
                         vpn_retries_before_reboot=outer.config.vpn_retries_before_reboot,
                         vpn_max_reboots_per_day=outer.config.vpn_max_reboots_per_day,
@@ -820,6 +811,10 @@ def load_config() -> AgentConfig:
         vpn_type=data.get("vpnType"),
         vpn_name=data.get("vpnName"),
         vpn_health_host=data.get("vpnHealthHost"),
+        vpn_health_interface=data.get("vpnHealthInterface"),
+        vpn_probe_interval_seconds=data.get("vpnProbeIntervalSeconds", VPN_PROBE_INTERVAL_SECONDS),
+        vpn_startup_grace_seconds=data.get("vpnStartupGraceSeconds", VPN_STARTUP_GRACE_SECONDS),
+        vpn_failure_threshold=data.get("vpnFailureThreshold", VPN_RECOVERY_FAILURE_THRESHOLD),
         internet_health_host=data.get("internetHealthHost", DEFAULT_INTERNET_HEALTH_HOST),
         vpn_retries_before_reboot=max(0, parse_int_value(data.get("vpnRetriesBeforeReboot"), 0)),
         vpn_max_reboots_per_day=max(0, parse_int_value(data.get("vpnMaxRebootsPerDay"), 1)),
@@ -867,6 +862,10 @@ def config_to_payload(config: AgentConfig) -> dict[str, Any]:
         "vpnType": normalized.vpn_type,
         "vpnName": normalized.vpn_name,
         "vpnHealthHost": normalized.vpn_health_host,
+        "vpnHealthInterface": normalized.vpn_health_interface,
+        "vpnProbeIntervalSeconds": normalized.vpn_probe_interval_seconds,
+        "vpnStartupGraceSeconds": normalized.vpn_startup_grace_seconds,
+        "vpnFailureThreshold": normalized.vpn_failure_threshold,
         "internetHealthHost": normalized.internet_health_host,
         "vpnRetriesBeforeReboot": max(0, int(normalized.vpn_retries_before_reboot)),
         "vpnMaxRebootsPerDay": max(0, int(normalized.vpn_max_reboots_per_day)),
@@ -887,6 +886,10 @@ def validate_agent_config_details(config: AgentConfig) -> list[tuple[str, str]]:
             errors.append(("vpn_name", "VPN connection name/interface may contain only letters, digits, '.', '_', '@', and '-'."))
         if not normalized.vpn_health_host:
             errors.append(("vpn_health_host", "VPN connection style requires a VPN health host or IP address."))
+        if normalized.vpn_retries_before_reboot and not normalized.internet_health_host:
+            errors.append(("internet_health_host", "An internet health host is required to enable automatic reboot."))
+        if normalized.vpn_health_interface and not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", normalized.vpn_health_interface):
+            errors.append(("vpn_health_interface", "VPN health interface must be a valid Linux interface name."))
     return errors
 
 
@@ -908,7 +911,7 @@ def normalize_agent_config(config: AgentConfig) -> AgentConfig:
     vpn_type = normalize_choice_value(config.vpn_type, ("wireguard", "openvpn"), None)
     vpn_name = normalize_optional_text(config.vpn_name)
     vpn_health_host = normalize_optional_text(config.vpn_health_host)
-    internet_health_host = normalize_text_value(config.internet_health_host, DEFAULT_INTERNET_HEALTH_HOST)
+    internet_health_host = normalize_optional_text(config.internet_health_host)
     vpn_retries_before_reboot = max(0, parse_int_value(config.vpn_retries_before_reboot, 0))
     vpn_max_reboots_per_day = max(0, parse_int_value(config.vpn_max_reboots_per_day, 1))
     if temperature_source != "path":
@@ -943,6 +946,10 @@ def normalize_agent_config(config: AgentConfig) -> AgentConfig:
         vpn_type=vpn_type,
         vpn_name=vpn_name,
         vpn_health_host=vpn_health_host,
+        vpn_health_interface=normalize_optional_text(config.vpn_health_interface) if vpn_type == "openvpn" else None,
+        vpn_probe_interval_seconds=max(1, parse_int_value(config.vpn_probe_interval_seconds, VPN_PROBE_INTERVAL_SECONDS)),
+        vpn_startup_grace_seconds=max(0, parse_int_value(config.vpn_startup_grace_seconds, VPN_STARTUP_GRACE_SECONDS)),
+        vpn_failure_threshold=max(1, parse_int_value(config.vpn_failure_threshold, VPN_RECOVERY_FAILURE_THRESHOLD)),
         internet_health_host=internet_health_host,
         vpn_retries_before_reboot=vpn_retries_before_reboot,
         vpn_max_reboots_per_day=vpn_max_reboots_per_day,
@@ -1647,57 +1654,63 @@ def run_agent(config: AgentConfig) -> None:
     if not config.heartbeat_webhook_url or not config.metrics_webhook_url or not config.command_poll_webhook_url:
         raise SystemExit("Agent is paired with an old configuration. Pair it again to receive webhook URLs.")
 
-    stop_event = threading.Event()
     SHUTDOWN_EVENT.clear()
 
     def stop_handler(_signum: int, _frame: Any) -> None:
         SHUTDOWN_EVENT.set()
-        stop_event.set()
 
     signal.signal(signal.SIGINT, stop_handler)
     signal.signal(signal.SIGTERM, stop_handler)
 
     collector = SystemMetricsCollector(config)
-    vpn_recovery = collector._vpn_recovery
+    watchdog = None
+    if collector._vpn_recovery.enabled:
+        watchdog = threading.Thread(target=collector._vpn_recovery.run, name="vpn-watchdog", daemon=True)
+        watchdog.start()
     LOGGER.info("Agent started for node '%s'", config.node_name)
-    send_heartbeat(config, vpn_recovery)
-    send_metrics(config, collector.collect(), vpn_recovery)
-    poll_commands(config, collector, vpn_recovery)
+    try:
+        run_agent_loop(config, collector)
+    finally:
+        SHUTDOWN_EVENT.set()
+        if watchdog:
+            watchdog.join()
+        LOGGER.info("Agent stopped")
+
+
+def run_agent_loop(config: AgentConfig, collector: SystemMetricsCollector) -> None:
+    send_heartbeat(config)
+    send_metrics(config, collector.collect())
+    poll_commands(config, collector)
 
     next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL_SECONDS
     next_metrics = time.monotonic() + METRICS_INTERVAL_SECONDS
     next_command_poll = time.monotonic() + COMMAND_POLL_INTERVAL_SECONDS
 
-    while not stop_event.is_set():
+    while not SHUTDOWN_EVENT.is_set():
         now = time.monotonic()
         if now >= next_heartbeat:
-            send_heartbeat(config, vpn_recovery)
+            send_heartbeat(config)
             next_heartbeat = now + HEARTBEAT_INTERVAL_SECONDS
         if now >= next_metrics:
-            send_metrics(config, collector.collect(), vpn_recovery)
+            send_metrics(config, collector.collect())
             next_metrics = now + METRICS_INTERVAL_SECONDS
         if now >= next_command_poll:
-            poll_commands(config, collector, vpn_recovery)
+            poll_commands(config, collector)
             next_command_poll = now + COMMAND_POLL_INTERVAL_SECONDS
-        stop_event.wait(1)
-    LOGGER.info("Agent stopped")
+        SHUTDOWN_EVENT.wait(1)
 
 
-def send_heartbeat(config: AgentConfig, vpn_recovery: VpnRecoveryManager | None = None) -> None:
+def send_heartbeat(config: AgentConfig) -> None:
     try:
         send_json(
             config.heartbeat_webhook_url,
             {"node_secret": config.node_secret},
         )
-        if vpn_recovery:
-            vpn_recovery.record_success()
     except (error.URLError, TimeoutError, OSError, HostWatchRequestError) as exc:
         report_request_failure("heartbeat", exc)
-        if vpn_recovery:
-            vpn_recovery.record_failure("heartbeat", exc)
 
 
-def send_metrics(config: AgentConfig, snapshot: dict[str, Any], vpn_recovery: VpnRecoveryManager | None = None) -> None:
+def send_metrics(config: AgentConfig, snapshot: dict[str, Any]) -> None:
     try:
         send_json(
             config.metrics_webhook_url,
@@ -1708,27 +1721,18 @@ def send_metrics(config: AgentConfig, snapshot: dict[str, Any], vpn_recovery: Vp
                 "agent_version": AGENT_VERSION,
             },
         )
-        if vpn_recovery:
-            vpn_recovery.record_success()
     except (error.URLError, TimeoutError, OSError, HostWatchRequestError) as exc:
         report_request_failure("metrics", exc)
-        if vpn_recovery:
-            vpn_recovery.record_failure("metrics", exc)
 
 
 def poll_commands(
     config: AgentConfig,
     collector: SystemMetricsCollector,
-    vpn_recovery: VpnRecoveryManager | None = None,
 ) -> None:
     try:
         response = send_json(config.command_poll_webhook_url, {"node_secret": config.node_secret})
-        if vpn_recovery:
-            vpn_recovery.record_success()
     except (error.URLError, TimeoutError, OSError, HostWatchRequestError) as exc:
         report_request_failure("command poll", exc)
-        if vpn_recovery:
-            vpn_recovery.record_failure("command poll", exc)
         return
 
     command = response.get("command")
@@ -1965,12 +1969,20 @@ def format_vpn_recovery_history(history: Any) -> str:
         lines.append(f"Entry {index}")
         lines.append(f"started: {item.get('started_at') or 'unknown'}")
         lines.append(f"ended: {item.get('ended_at') or 'unknown'}")
-        lines.append(f"request kind: {item.get('request_kind') or 'unknown'}")
-        lines.append(f"request error: {item.get('request_error') or 'unknown'}")
+        if item.get("trigger"):
+            lines.append(f"trigger: {item['trigger']}")
+        else:
+            lines.append(f"request kind: {item.get('request_kind') or 'unknown'}")
+            request_error = re.sub(r"(/api/webhook/)[^\s,]+", r"\1[redacted]", str(item.get("request_error") or "unknown"))
+            lines.append(f"request error: {request_error}")
         lines.append(f"vpn type: {item.get('vpn_type') or 'unknown'}")
         lines.append(f"vpn name: {item.get('vpn_name') or 'unknown'}")
+        if item.get("vpn_health_interface"):
+            lines.append(f"vpn health interface: {item['vpn_health_interface']}")
         lines.append(f"vpn health host: {item.get('vpn_health_host') or 'unknown'}")
         lines.append(f"vpn health reachable: {format_bool(item.get('vpn_health_ok'))}")
+        if "vpn_health_ok_after" in item:
+            lines.append(f"vpn health reachable after restart: {format_bool(item['vpn_health_ok_after'])}")
         lines.append(f"internet health host: {item.get('internet_health_host') or 'unknown'}")
         lines.append(f"internet without tunnel reachable: {format_bool(item.get('internet_ok_without_vpn'))}")
         lines.append(f"action: {item.get('action') or 'unknown'}")
@@ -1980,18 +1992,23 @@ def format_vpn_recovery_history(history: Any) -> str:
         lines.append(f"tunnel start result: {item.get('tunnel_start_result') or 'unknown'}")
         if item.get("tunnel_start_message"):
             lines.append(f"tunnel start message: {item.get('tunnel_start_message')}")
-        lines.append(f"HA host: {item.get('ha_host') or 'unknown'}")
-        lines.append(f"HA host IPs before: {format_list(item.get('ha_host_ips_before'))}")
-        lines.append(f"HA host IPs after: {format_list(item.get('ha_host_ips_after'))}")
+        if item.get("ha_host"):
+            lines.append(f"HA host: {item['ha_host']}")
+            lines.append(f"HA host IPs before: {format_list(item.get('ha_host_ips_before'))}")
+            lines.append(f"HA host IPs after: {format_list(item.get('ha_host_ips_after'))}")
         if item.get("wireguard_endpoint_before") is not None or item.get("wireguard_endpoint_after") is not None:
             lines.append(f"WireGuard endpoint before: {item.get('wireguard_endpoint_before') or 'unknown'}")
             lines.append(f"WireGuard endpoint after: {item.get('wireguard_endpoint_after') or 'unknown'}")
-            lines.append(f"WireGuard endpoint changed: {format_bool(item.get('wireguard_endpoint_changed'))}")
+            before = item.get("wireguard_endpoint_before")
+            after = item.get("wireguard_endpoint_after")
+            lines.append(f"WireGuard endpoint changed: {format_bool(before != after if before and after else None)}")
         if item.get("reboot_result") is not None:
             lines.append(f"reboot result: {item.get('reboot_result')}")
             lines.append(f"reboot message: {item.get('reboot_message') or '-'}")
         if item.get("recovered_at") is not None:
             lines.append(f"HA contact recovered at: {item.get('recovered_at')}")
+        if item.get("vpn_recovered_at") is not None:
+            lines.append(f"VPN recovered at: {item['vpn_recovered_at']}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -2481,40 +2498,17 @@ def privileged_command(argv: list[str]) -> list[str]:
     return ["__hostwatch_root_required__", *argv]
 
 
-def build_vpn_restart_command(config: AgentConfig) -> list[str] | None:
-    """Return an allowlisted VPN restart command for the configured tunnel."""
+def build_vpn_service_command(config: AgentConfig, action: str) -> list[str] | None:
+    if action not in {"stop", "start"}:
+        return None
     if config.connection_style != "vpn" or not config.vpn_type or not config.vpn_name:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_.@-]+", config.vpn_name):
         return None
     if config.vpn_type == "wireguard":
-        return privileged_command(["systemctl", "restart", f"wg-quick@{config.vpn_name}"])
+        return privileged_command(["systemctl", action, f"wg-quick@{config.vpn_name}.service"])
     if config.vpn_type == "openvpn":
-        return privileged_command(["systemctl", "restart", f"openvpn-client@{config.vpn_name}"])
-    return None
-
-
-def build_vpn_stop_command(config: AgentConfig) -> list[str] | None:
-    if config.connection_style != "vpn" or not config.vpn_type or not config.vpn_name:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", config.vpn_name):
-        return None
-    if config.vpn_type == "wireguard":
-        return privileged_command(["systemctl", "stop", f"wg-quick@{config.vpn_name}"])
-    if config.vpn_type == "openvpn":
-        return privileged_command(["systemctl", "stop", f"openvpn-client@{config.vpn_name}"])
-    return None
-
-
-def build_vpn_start_command(config: AgentConfig) -> list[str] | None:
-    if config.connection_style != "vpn" or not config.vpn_type or not config.vpn_name:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", config.vpn_name):
-        return None
-    if config.vpn_type == "wireguard":
-        return privileged_command(["systemctl", "start", f"wg-quick@{config.vpn_name}"])
-    if config.vpn_type == "openvpn":
-        return privileged_command(["systemctl", "start", f"openvpn-client@{config.vpn_name}"])
+        return privileged_command(["systemctl", action, f"openvpn-client@{config.vpn_name}.service"])
     return None
 
 
@@ -2527,7 +2521,7 @@ def build_wireguard_show_command(config: AgentConfig) -> list[str] | None:
     return privileged_command([executable, "show", config.vpn_name, "endpoints"])
 
 
-def ping_host(host: str, *, timeout_seconds: int = 3) -> bool:
+def ping_host(host: str | None, *, interface: str | None = None, timeout_seconds: int = 3) -> bool:
     target = (host or "").strip()
     if not target:
         return False
@@ -2535,8 +2529,11 @@ def ping_host(host: str, *, timeout_seconds: int = 3) -> bool:
     if not executable:
         return False
     try:
+        command = [executable, "-n", "-c", "1", "-W", str(timeout_seconds)]
+        if interface:
+            command.extend(["-I", interface])
         result = subprocess.run(
-            [executable, "-c", "1", "-W", str(timeout_seconds), target],
+            [*command, "--", target],
             check=False,
             capture_output=True,
             text=True,
@@ -2549,11 +2546,11 @@ def ping_host(host: str, *, timeout_seconds: int = 3) -> bool:
 
 def test_internet_without_vpn(config: AgentConfig) -> dict[str, Any]:
     """Temporarily stop the configured VPN, test internet reachability, and always bring it back."""
-    stop_command = build_vpn_stop_command(config)
-    start_command = build_vpn_start_command(config)
+    stop_command = build_vpn_service_command(config, "stop")
+    start_command = build_vpn_service_command(config, "start")
     before_endpoint = read_wireguard_endpoint(config)
     result: dict[str, Any] = {
-        "internet_ok_without_vpn": False,
+        "internet_ok_without_vpn": None,
         "tunnel_stop_result": "unavailable",
         "tunnel_start_result": "unavailable",
         "wireguard_endpoint_before": before_endpoint,
@@ -2563,18 +2560,18 @@ def test_internet_without_vpn(config: AgentConfig) -> dict[str, Any]:
     if stop_command is None or start_command is None:
         LOGGER.warning("Cannot test internet without VPN because the tunnel commands are not available")
         return result
-    stop_result = run_power_command(stop_command, f"Stopping {config.vpn_type} connection {config.vpn_name}")
-    result["tunnel_stop_result"] = stop_result["status"]
-    result["tunnel_stop_message"] = stop_result["message"].strip()
-    if stop_result["status"] != "completed":
-        LOGGER.warning("Failed to stop VPN tunnel for internet diagnostics: %s", stop_result["message"].strip())
+    if SHUTDOWN_EVENT.is_set():
         return result
-    internet_ok = False
     try:
-        time.sleep(2)
-        internet_ok = ping_host(config.internet_health_host or DEFAULT_INTERNET_HEALTH_HOST)
+        stop_result = run_power_command(stop_command, f"Stopping {config.vpn_type} connection {config.vpn_name}")
+        result["tunnel_stop_result"] = stop_result["status"]
+        result["tunnel_stop_message"] = stop_result["message"].strip()
+        if stop_result["status"] == "completed" and config.internet_health_host and not SHUTDOWN_EVENT.wait(2):
+            result["internet_ok_without_vpn"] = ping_host(config.internet_health_host)
     finally:
-        start_result = run_power_command(start_command, f"Starting {config.vpn_type} connection {config.vpn_name}")
+        start_result = run_power_command(
+            start_command, f"Starting {config.vpn_type} connection {config.vpn_name}", timeout=75
+        )
         result["tunnel_start_result"] = start_result["status"]
         result["tunnel_start_message"] = start_result["message"].strip()
         if start_result["status"] != "completed":
@@ -2582,9 +2579,8 @@ def test_internet_without_vpn(config: AgentConfig) -> dict[str, Any]:
         else:
             LOGGER.info("Restored VPN tunnel after connectivity diagnostics")
     after_endpoint = read_wireguard_endpoint(config)
-    result["internet_ok_without_vpn"] = internet_ok
     result["wireguard_endpoint_after"] = after_endpoint
-    if before_endpoint is not None or after_endpoint is not None:
+    if before_endpoint and after_endpoint:
         result["wireguard_endpoint_changed"] = before_endpoint != after_endpoint
     return result
 
@@ -2659,10 +2655,12 @@ def read_wireguard_endpoint(config: AgentConfig) -> str | None:
     for line in lines:
         parts = line.split()
         if len(parts) >= 2:
+            if parts[1] == "(none)":
+                return None
             endpoints.append(parts[1])
         else:
-            endpoints.append(line)
-    return ", ".join(endpoints)
+            return None
+    return ", ".join(sorted(endpoints)) or None
 
 
 def read_last_apt_upgrade_at() -> str | None:
@@ -2708,32 +2706,7 @@ def parse_apt_history_timestamp(value: str) -> str | None:
     return iso_timestamp(time.mktime(struct_time))
 
 
-def ha_url_hostname(url: str | None) -> str | None:
-    if not isinstance(url, str) or not url.strip():
-        return None
-    parsed = urlparse(url)
-    return parsed.hostname or None
-
-
-def resolve_host_ips(host: str | None) -> list[str]:
-    if not isinstance(host, str) or not host.strip():
-        return []
-    try:
-        results = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return []
-    addresses: list[str] = []
-    seen: set[str] = set()
-    for item in results:
-        address = item[4][0]
-        if address in seen:
-            continue
-        seen.add(address)
-        addresses.append(address)
-    return addresses
-
-
-def run_power_command(command: list[str], success_message: str) -> dict[str, Any]:
+def run_power_command(command: list[str], success_message: str, *, timeout: int = 30) -> dict[str, Any]:
     if command and command[0] == "__hostwatch_root_required__":
         return {
             "status": "error",
@@ -2746,7 +2719,7 @@ def run_power_command(command: list[str], success_message: str) -> dict[str, Any
             check=True,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
         )
         return {"status": "completed", "message": f"{success_message}\n", "returncode": 0}
     except subprocess.CalledProcessError as exc:
@@ -2755,7 +2728,7 @@ def run_power_command(command: list[str], success_message: str) -> dict[str, Any
             "message": summarize_command_output(exc.stdout, exc.stderr, f"{success_message} failed") + "\n",
             "returncode": exc.returncode,
         }
-    except (subprocess.SubprocessError, FileNotFoundError) as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         return {"status": "error", "message": f"{success_message} failed: {exc}\n", "returncode": 127}
 
 
@@ -3360,6 +3333,8 @@ def configure_agent_guided(config: AgentConfig) -> None:
     current = normalize_agent_config(config)
     print(f"Config file: {DEFAULT_CONFIG_PATH}")
     for field in CONFIG_FIELDS:
+        if field.key in VPN_ADVANCED_FIELDS:
+            continue
         if not is_config_field_visible(current, field.key):
             continue
         current = edit_config_field(current, field.key, guided=True)
@@ -3524,7 +3499,7 @@ def tui_edit_config_field(stdscr: Any, config: AgentConfig, field: ConfigField) 
     defaults: dict[str, str] = {
         "temperature_path": config.temperature_path or "/sys/class/thermal/thermal_zone0/temp",
         "vpn_name": config.vpn_name or ("wg0" if config.vpn_type == "wireguard" else "client"),
-        "internet_health_host": config.internet_health_host or DEFAULT_INTERNET_HEALTH_HOST,
+        "internet_health_host": config.internet_health_host or "",
     }
     entered = tui_input_box(stdscr, field.label, defaults.get(field.key, current_value if current_value != "none" else ""))
     if entered is None:
@@ -3671,6 +3646,13 @@ def prompt_int(label: str, current: int, *, minimum: int = 0) -> int:
         return value
 
 
+VPN_ADVANCED_FIELDS = {
+    "vpn_probe_interval_seconds": 1,
+    "vpn_startup_grace_seconds": 0,
+    "vpn_failure_threshold": 1,
+}
+
+
 CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("node_name", "Node name"),
     ConfigField("ha_url_mode", "Home Assistant URL mode", "choice", ("local", "external")),
@@ -3684,7 +3666,11 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("vpn_type", "VPN type", "choice", ("wireguard", "openvpn")),
     ConfigField("vpn_name", "VPN connection name/interface"),
     ConfigField("vpn_health_host", "VPN health host"),
+    ConfigField("vpn_health_interface", "OpenVPN tunnel interface"),
     ConfigField("internet_health_host", "Internet health host"),
+    ConfigField("vpn_probe_interval_seconds", "VPN probe interval (seconds)", "int"),
+    ConfigField("vpn_startup_grace_seconds", "VPN startup grace (seconds)", "int"),
+    ConfigField("vpn_failure_threshold", "Consecutive VPN probe failures", "int"),
     ConfigField("vpn_retries_before_reboot", "Reconnect attempts before reboot", "int"),
     ConfigField("vpn_max_reboots_per_day", "Maximum automatic reboots per day", "int"),
 )
@@ -3693,7 +3679,9 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
 def is_config_field_visible(config: AgentConfig, key: str) -> bool:
     if key == "temperature_path":
         return config.temperature_source == "path"
-    if key in {
+    if key == "vpn_health_interface":
+        return config.connection_style == "vpn" and config.vpn_type == "openvpn"
+    if key in VPN_ADVANCED_FIELDS or key in {
         "vpn_type",
         "vpn_name",
         "vpn_health_host",
@@ -3759,10 +3747,16 @@ def apply_config_field_value(config: AgentConfig, key: str, value: Any) -> tuple
         if config.connection_style != "vpn":
             return config, "Set connection style to 'vpn' first."
         return replace_config(config, vpn_health_host=(str(value).strip() or None)), None
+    if key == "vpn_health_interface":
+        return replace_config(config, vpn_health_interface=normalize_optional_text(value)), None
+    if key in VPN_ADVANCED_FIELDS:
+        return replace_config(config, **{
+            key: max(VPN_ADVANCED_FIELDS[key], parse_int_value(value, getattr(config, key)))
+        }), None
     if key == "internet_health_host":
         if config.connection_style != "vpn":
             return config, "Set connection style to 'vpn' first."
-        return replace_config(config, internet_health_host=(str(value).strip() or DEFAULT_INTERNET_HEALTH_HOST)), None
+        return replace_config(config, internet_health_host=normalize_optional_text(value)), None
     if key == "vpn_retries_before_reboot":
         if config.connection_style != "vpn":
             return config, "Set connection style to 'vpn' first."
@@ -3854,11 +3848,22 @@ def edit_config_field(config: AgentConfig, key: str, *, guided: bool) -> AgentCo
         if message and not guided:
             print(message)
         return updated
+    if key == "vpn_health_interface":
+        updated, _ = apply_config_field_value(
+            config, key, prompt_text("OpenVPN tunnel interface", config.vpn_health_interface or "")
+        )
+        return updated
+    if key in VPN_ADVANCED_FIELDS:
+        field = next(field for field in CONFIG_FIELDS if field.key == key)
+        updated, _ = apply_config_field_value(
+            config, key, prompt_int(field.label, getattr(config, key), minimum=VPN_ADVANCED_FIELDS[key])
+        )
+        return updated
     if key == "internet_health_host":
         updated, message = apply_config_field_value(
             config,
             key,
-            prompt_text("Internet health host or IP address", config.internet_health_host or DEFAULT_INTERNET_HEALTH_HOST),
+            prompt_text("Internet health host or IP address (optional)", config.internet_health_host or ""),
         )
         if message and not guided:
             print(message)
@@ -3913,8 +3918,12 @@ def config_field_display_value(config: AgentConfig, key: str) -> str:
         return config.vpn_name or "none"
     if key == "vpn_health_host":
         return config.vpn_health_host or "none"
+    if key == "vpn_health_interface":
+        return config.vpn_health_interface or "none"
+    if key in VPN_ADVANCED_FIELDS:
+        return str(getattr(config, key))
     if key == "internet_health_host":
-        return config.internet_health_host or DEFAULT_INTERNET_HEALTH_HOST
+        return config.internet_health_host or "none"
     if key == "vpn_retries_before_reboot":
         return str(config.vpn_retries_before_reboot)
     if key == "vpn_max_reboots_per_day":

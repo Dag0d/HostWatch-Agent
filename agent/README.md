@@ -101,17 +101,15 @@ The agent has two configuration experiences:
 
 The installer uses the guided flow automatically during first-time setup.
 
-VPN recovery is optional. If `connectionStyle` is left at `local`, the agent behaves exactly like a normal direct HostWatch node. When set to `vpn`, the agent can restart an allowlisted WireGuard or OpenVPN systemd tunnel after repeated Home Assistant request failures.
+VPN recovery is optional. With `connectionStyle: local`, the watchdog does not run. In VPN mode it independently checks a configured `vpnHealthHost`, preferably an IP address that answers ICMP inside the tunnel. A working or failing Home Assistant request does not affect the watchdog. Install `ping` (for example, from `iputils-ping` on Debian or Ubuntu).
 
-The VPN recovery flow is conservative:
+- WireGuard probes use the interface named by `vpnName`. For OpenVPN, set `vpnHealthInterface` to the actual tunnel device; the service instance name in `vpnName` can be different. The watchdog does not run OpenVPN probes until an interface is configured.
+- The default startup grace is 60 seconds. The agent then checks every 30 seconds and starts recovery after three consecutive failures. Change `vpnStartupGraceSeconds`, `vpnProbeIntervalSeconds`, or `vpnFailureThreshold` in the configuration editor or `agent.json`, then restart the agent.
+- Recovery stops only the configured VPN service. If `internetHealthHost` is set, the agent checks it with the tunnel stopped. It always attempts to start the tunnel again, even if the uplink check fails. The agent records a recovery only when it gets a successful reply over the tunnel.
+- If the uplink check fails or is not configured, the watchdog backs off before another attempt. Automatic reboot is off by default and requires a successful uplink check, unsuccessful VPN reconnects, and an explicitly configured `vpnRetriesBeforeReboot`.
+- Use the maintenance panel's VPN recovery history to see which check failed, whether the service restarted, and when the tunnel answered again. A WireGuard endpoint change is reported only if both endpoints were readable.
 
-- repeated failed requests to Home Assistant trigger connectivity diagnostics
-- the agent pings a configured `vpnHealthHost`
-- if that host is unreachable, the agent temporarily stops the configured VPN tunnel
-- it then pings `internetHealthHost` without the tunnel
-- the tunnel is always started again afterwards
-- only when internet works without the tunnel does the agent treat the issue as a likely VPN problem and count a reconnect attempt
-- if the internet is also down without the tunnel, the agent assumes a broader uplink/WAN problem and skips VPN recovery for a cooldown period
+The watchdog does not manage systemd startup ordering. On a node where the VPN starts before the physical uplink is ready, configure the local VPN unit to wait for the appropriate uplink and address family. Avoid waiting on the VPN interface itself.
 
 ## Home Assistant Entity IDs
 
@@ -134,7 +132,6 @@ sensor.hostwatch_<node_name>_fs_root_used_percent
 sensor.hostwatch_<node_name>_fs_root_total_bytes
 sensor.hostwatch_<node_name>_fs_root_used_bytes
 sensor.hostwatch_<node_name>_fs_root_available_bytes
-sensor.hostwatch_<node_name>_uptime_seconds
 sensor.hostwatch_<node_name>_boot_time
 sensor.hostwatch_<node_name>_apt_upgradable_count
 sensor.hostwatch_<node_name>_apt_last_checked
@@ -199,7 +196,6 @@ recorder:
       - sensor.hostwatch_*_fs_root_total_bytes
       - sensor.hostwatch_*_fs_root_used_bytes
       - sensor.hostwatch_*_fs_root_available_bytes
-      - sensor.hostwatch_*_uptime_seconds
       - sensor.hostwatch_*_apt_last_checked
       - sensor.hostwatch_*_maintenance_mode
       - sensor.hostwatch_*_ip_address_*

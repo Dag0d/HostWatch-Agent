@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Dependency-free HostWatch agent for Ubuntu-style Linux hosts."""
+"""HostWatch monitoring and command client for Linux hosts."""
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import calendar
+import hmac
 import curses
 import curses.textpad
 import fcntl
@@ -14,6 +16,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -28,13 +31,25 @@ import tarfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# Installed entry points use isolated Python; import only root-owned siblings.
+if __package__:
+    from . import hw_helper, hw_transport, hw_update
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import hw_helper, hw_transport, hw_update
+
+HostWatchRequestError = hw_transport.HostWatchRequestError
+send_json = hw_transport.send_json
+HELPER_OUTPUT = None
+MANAGED = os.environ.get("HOSTWATCH_MANAGED") == "1"
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib import error, request
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
-AGENT_VERSION = "2026.12.2"
+AGENT_VERSION = "2026.12.4"
 DEFAULT_CONFIG_PATH = Path(os.environ.get("HOSTWATCH_CONFIG_PATH", "/etc/hostwatch/agent.json"))
 DEFAULT_STATE_PATH = Path(os.environ.get("HOSTWATCH_STATE_PATH", str(DEFAULT_CONFIG_PATH.with_suffix(".state.json"))))
 DEFAULT_SERVICE_NAME = os.environ.get("HOSTWATCH_SERVICE_NAME", "hostwatch-agent.service")
@@ -60,20 +75,7 @@ RPI_EEPROM_CONFIG_PATH = Path("/etc/default/rpi-eeprom-update")
 RPI_EEPROM_TRACK_VAR = "FIRMWARE_RELEASE_STATUS"
 RPI_EEPROM_TRACK_ALIASES = ("FIRMWARE_RELEASE",)
 RPI_EEPROM_FLASHROM_VAR = "RPI_EEPROM_USE_FLASHROM"
-RELEASE_REPOSITORY = "Dag0d/HostWatch-Agent"
-RELEASE_API_LATEST_URL = f"https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/latest"
-RELEASE_API_TAG_URL_TEMPLATE = f"https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/tags/{{tag}}"
-RELEASE_ALLOWED_HOSTS = {"api.github.com", "github.com", "objects.githubusercontent.com"}
-RELEASE_MANIFEST_PREFIX = "hostwatch-agent-manifest-"
-RELEASE_TARBALL_PREFIX = "hostwatch-agent-"
-RELEASE_ARTIFACT_TYPE = "agent"
-RELEASE_BACKUP_DIR = DEFAULT_STATE_PATH.parent / "updates"
-RELEASE_PUBLIC_KEY_PATH = Path(__file__).resolve().with_name("release_signing_public.pem")
-RELEASE_REQUIRED_FILES = {
-    "hostwatch_agent.py",
-    "install.sh",
-    "release_signing_public.pem",
-}
+
 LOG_FORMAT = "%(asctime)s %(levelname)s [hostwatch-agent] %(message)s"
 
 logging.basicConfig(level=os.environ.get("HOSTWATCH_LOG_LEVEL", "INFO").upper(), format=LOG_FORMAT)
@@ -160,8 +162,19 @@ class AgentStateStore:
         with self._lock:
             self._data[key] = value
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(self._data, indent=2), encoding="utf8")
-            os.chmod(self.path, 0o600)
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as handle:
+                handle.write(json.dumps(self._data, indent=2).encode())
+            os.replace(handle.name, self.path)
+
+
+def valid_run_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def open_run_file(path: Path, mode: str):
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW, 0o600)
+    return open(path, mode, encoding="utf8", errors="replace", opener=opener)
 
 
 class CommandOutputStore:
@@ -169,42 +182,48 @@ class CommandOutputStore:
 
     def __init__(self) -> None:
         self.path = DEFAULT_STATE_PATH.parent / "command-runs"
-        self.path.mkdir(parents=True, exist_ok=True)
+        self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.path.is_symlink():
+            raise OSError("Invalid command history directory")
         os.chmod(self.path, 0o700)
 
     def append(self, command: dict[str, Any], output: str) -> None:
         run_id = command.get("run_id")
         command_type = command.get("type")
-        if not isinstance(run_id, str) or not isinstance(command_type, str):
+        if not valid_run_id(run_id) or not isinstance(command_type, str):
             return
         log_path = self.path / f"{run_id}.log"
         meta_path = self.path / f"{run_id}.json"
-        with log_path.open("a", encoding="utf8") as handle:
+        with open_run_file(log_path, "a") as handle:
             handle.write(output)
-        os.chmod(log_path, 0o600)
+            os.fchmod(handle.fileno(), 0o600)
         if not meta_path.exists():
             meta = {
                 "run_id": run_id,
                 "command_type": command_type,
                 "created_at": command.get("requested_at") or iso_timestamp(time.time()),
             }
-            meta_path.write_text(json.dumps(meta, indent=2), encoding="utf8")
-            os.chmod(meta_path, 0o600)
+            with open_run_file(meta_path, "x") as handle:
+                json.dump(meta, handle)
         self._prune(command_type)
 
     def read(self, run_id: Any) -> str | None:
-        if not isinstance(run_id, str):
+        if not valid_run_id(run_id):
             return None
-        log_path = self.path / f"{run_id}.log"
-        if not log_path.exists():
+        try:
+            with open_run_file(self.path / f"{run_id}.log", "r") as handle:
+                return handle.read(131072)
+        except OSError:
             return None
-        return log_path.read_text(encoding="utf8", errors="replace")
 
     def _prune(self, command_type: str) -> None:
         items: list[dict[str, Any]] = []
         for meta_path in self.path.glob("*.json"):
             try:
-                meta = json.loads(meta_path.read_text(encoding="utf8"))
+                if not valid_run_id(meta_path.stem):
+                    continue
+                with open_run_file(meta_path, "r") as handle:
+                    meta = json.load(handle)
             except (OSError, ValueError):
                 continue
             if meta.get("command_type") == command_type:
@@ -214,7 +233,7 @@ class CommandOutputStore:
         for item in items[2:]:
             meta_path = item["_meta_path"]
             run_id = item.get("run_id")
-            if isinstance(run_id, str):
+            if valid_run_id(run_id) and run_id == meta_path.stem:
                 (self.path / f"{run_id}.log").unlink(missing_ok=True)
             meta_path.unlink(missing_ok=True)
 
@@ -350,7 +369,7 @@ class VpnRecoveryManager:
             LOGGER.warning("VPN still unreachable, but the daily auto-reboot limit has been reached")
             return
         LOGGER.warning("VPN still unreachable after repeated reconnect attempts; rebooting the node")
-        result = run_power_command(privileged_command(["systemctl", "reboot", "--no-block"]), "Automatic reboot triggered")
+        result = run_power_command(["systemctl", "reboot", "--no-block"], "Automatic reboot triggered")
         history_entry["reboot_result"] = result["status"]
         history_entry["reboot_message"] = result["message"].strip()
         if result["status"] == "completed":
@@ -420,8 +439,7 @@ class DiscoveryHandle:
                 self._process.kill()
 
 
-class HostWatchRequestError(Exception):
-    """Raised when a webhook request returns an unexpected HTTP response."""
+
 
 
 class SystemMetricsCollector:
@@ -632,6 +650,8 @@ class PairingServer:
         self.port = port
         self.ssdp_uuid = ssdp_uuid
         self.session = PairingSession(code=create_pairing_code(), expires_at=time.time() + PAIRING_TIMEOUT_SECONDS)
+        self._pair_lock = threading.Lock()
+        self._consumed = False
         self._request_event = threading.Event()
         self._closed_event = threading.Event()
         self._cert_dir = Path(tempfile.mkdtemp(prefix="hostwatch-pairing-"))
@@ -656,10 +676,13 @@ class PairingServer:
         self._closed_event.wait(timeout=timeout)
 
     def approve(self) -> None:
-        self.session.approved = True
+        with self._pair_lock:
+            self.session.approved = bool(self.session.request_id and time.time() < self.session.expires_at)
 
     def _build_server(self) -> ThreadingHTTPServer:
         generate_self_signed_cert(self._cert_dir)
+        cert = ssl.PEM_cert_to_DER_cert((self._cert_dir / "pairing.crt").read_text())
+        self.session.code = hashlib.sha256(cert).hexdigest() + "." + self.session.code
 
         outer = self
 
@@ -677,15 +700,36 @@ class PairingServer:
                         "node_uid": outer.config.node_uid,
                         "node_name": outer.config.node_name,
                         "ha_url_mode": outer.config.ha_url_mode,
-                        "pairing_code": outer.session.code,
+                        "protocol": 2,
                         "expires_at": iso_timestamp(outer.session.expires_at),
                         **detect_platform(outer.config),
                     },
                 )
 
             def do_POST(self) -> None:  # noqa: N802
-                payload = self._read_json()
+                try:
+                    payload = self._read_json()
+                    with outer._pair_lock:
+                        if outer._consumed or time.time() >= outer.session.expires_at:
+                            self.send_error(410)
+                            return
+                        self._pair(payload)
+                except (ValueError, TypeError, KeyError):
+                    self.send_error(400)
+
+            def _pair(self, payload: dict) -> None:
                 if self.path == "/api/hostwatch/pairing/request":
+                    if outer.session.request_id or not hmac.compare_digest(
+                        outer.session.code, payload["pairing_code"]
+                    ):
+                        self.send_error(403)
+                        return
+                    url = payload["ha_url"]
+                    parsed = urlparse(url)
+                    if (parsed.scheme not in {"https", "http"} or not parsed.hostname
+                            or parsed.username or parsed.query or parsed.fragment
+                            or not url.isprintable() or not payload["ha_name"].isprintable()):
+                        raise ValueError
                     outer.session.request_id = str(uuid.uuid4())
                     outer.session.requested_ha_name = payload.get("ha_name")
                     outer.session.requested_ha_url = payload.get("ha_url")
@@ -696,7 +740,7 @@ class PairingServer:
                         {
                             "request_id": outer.session.request_id,
                             "status": "pending_approval",
-                            "pairing_code": outer.session.code,
+                            "protocol": 2,
                         },
                     )
                     return
@@ -707,6 +751,16 @@ class PairingServer:
                     if payload.get("request_id") != outer.session.request_id:
                         self._send_json(400, {"error": "request_mismatch"})
                         return
+                    if (payload["ha_url"] != outer.session.requested_ha_url
+                            or payload["ha_name"] != outer.session.requested_ha_name
+                            or not re.fullmatch("[0-9a-f]{64}", payload["node_secret"])):
+                        raise ValueError
+                    urls = {payload[f"{kind}_webhook_url"] for kind in (
+                        "heartbeat", "metrics", "command_result", "command_poll"
+                    )}
+                    pattern = re.escape(payload["ha_url"]) + r"/api/webhook/[0-9a-f]{32}"
+                    if len(urls) != 4 or not all(re.fullmatch(pattern, url) for url in urls):
+                        raise ValueError
                     next_config = AgentConfig(
                         node_name=outer.config.node_name,
                         node_uid=outer.config.node_uid,
@@ -738,6 +792,7 @@ class PairingServer:
                         vpn_max_reboots_per_day=outer.config.vpn_max_reboots_per_day,
                     )
                     save_config(next_config)
+                    outer._consumed = True
                     self._send_json(
                         200,
                         {
@@ -754,7 +809,9 @@ class PairingServer:
 
             def _read_json(self) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length else b"{}"
+                if not 0 < length <= 16384:
+                    raise ValueError
+                raw = self.rfile.read(length)
                 return json.loads(raw.decode("utf8"))
 
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -820,7 +877,7 @@ def load_config() -> AgentConfig:
         vpn_max_reboots_per_day=max(0, parse_int_value(data.get("vpnMaxRebootsPerDay"), 1)),
         )
     )
-    if config_to_payload(config) != data:
+    if os.access(DEFAULT_CONFIG_PATH, os.W_OK) and config_to_payload(config) != data:
         try:
             save_config(config)
         except ConfigValidationError as exc:
@@ -834,8 +891,15 @@ def save_config(config: AgentConfig) -> None:
         raise ConfigValidationError(errors)
     DEFAULT_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = config_to_payload(config)
-    DEFAULT_CONFIG_PATH.write_text(json.dumps(payload, indent=2), encoding="utf8")
-    os.chmod(DEFAULT_CONFIG_PATH, 0o600)
+    with tempfile.NamedTemporaryFile(dir=DEFAULT_CONFIG_PATH.parent, delete=False) as handle:
+        handle.write(json.dumps(payload, indent=2).encode())
+        if MANAGED:
+            import grp
+            os.fchown(handle.fileno(), 0, grp.getgrnam("hostwatch").gr_gid)
+            os.fchmod(handle.fileno(), 0o640)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(handle.name, DEFAULT_CONFIG_PATH)
 
 
 def config_to_payload(config: AgentConfig) -> dict[str, Any]:
@@ -956,40 +1020,7 @@ def normalize_agent_config(config: AgentConfig) -> AgentConfig:
     )
 
 
-def normalize_version(value: str | None) -> str | None:
-    """Normalize a release version or tag to a bare version string."""
-    if not isinstance(value, str):
-        return None
-    normalized = value.strip()
-    if normalized.startswith("v"):
-        normalized = normalized[1:]
-    return normalized or None
 
-
-def parse_version_components(value: str | None) -> tuple[int, ...] | None:
-    """Parse dotted integer version strings like 2026.4.1."""
-    normalized = normalize_version(value)
-    if not normalized:
-        return None
-    parts = normalized.split(".")
-    try:
-        return tuple(int(part) for part in parts)
-    except ValueError:
-        return None
-
-
-def compare_versions(left: str | None, right: str | None) -> int:
-    """Compare two dotted integer versions."""
-    left_parts = parse_version_components(left)
-    right_parts = parse_version_components(right)
-    if left_parts is None or right_parts is None:
-        left_text = normalize_version(left) or ""
-        right_text = normalize_version(right) or ""
-        return (left_text > right_text) - (left_text < right_text)
-    length = max(len(left_parts), len(right_parts))
-    padded_left = left_parts + (0,) * (length - len(left_parts))
-    padded_right = right_parts + (0,) * (length - len(right_parts))
-    return (padded_left > padded_right) - (padded_left < padded_right)
 
 
 def detect_platform(config: AgentConfig) -> dict[str, Any]:
@@ -1287,93 +1318,7 @@ def generate_self_signed_cert(cert_dir: Path) -> None:
     )
 
 
-def send_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    data = json.dumps(payload).encode("utf8")
-    req = request.Request(
-        url,
-        data=data,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": f"HostWatch-Agent/{AGENT_VERSION}",
-        },
-        method="POST",
-    )
-    try:
-        with request.urlopen(req, timeout=15) as response:
-            body = response.read().decode("utf8", errors="replace")
-            content_type = response.headers.get("Content-Type", "")
-            try:
-                return json.loads(body)
-            except ValueError as exc:
-                snippet = body.strip().replace("\n", " ")[:240]
-                raise HostWatchRequestError(
-                    f"non-JSON response from {url} "
-                    f"(status={response.status}, content-type={content_type or 'unknown'}): {snippet}"
-                ) from exc
-    except error.HTTPError as exc:
-        body = exc.read().decode("utf8", errors="replace")
-        snippet = body.strip().replace("\n", " ")[:240]
-        content_type = exc.headers.get("Content-Type", "") if exc.headers else ""
-        server = exc.headers.get("Server", "") if exc.headers else ""
-        cf_ray = exc.headers.get("CF-RAY", "") if exc.headers else ""
-        details = [
-            f"HTTP {exc.code} {exc.reason}",
-            f"url={url}",
-        ]
-        if content_type:
-            details.append(f"content-type={content_type}")
-        if server:
-            details.append(f"server={server}")
-        if cf_ray:
-            details.append(f"cf-ray={cf_ray}")
-        if snippet:
-            details.append(f"body={snippet}")
-        raise HostWatchRequestError(", ".join(details)) from exc
-    except error.URLError as exc:
-        raise HostWatchRequestError(format_url_error(url, exc)) from exc
 
-
-def ensure_allowed_release_url(url: str) -> None:
-    """Reject unexpected release hosts and non-HTTPS URLs."""
-    parsed = urlparse(url)
-    if parsed.scheme != "https":
-        raise ValueError(f"release URL must use https: {url}")
-    if parsed.hostname not in RELEASE_ALLOWED_HOSTS:
-        raise ValueError(f"release URL host is not allowed: {parsed.hostname}")
-
-
-def format_url_error(url: str, exc: error.URLError) -> str:
-    """Return a clearer request error string for DNS and transport failures."""
-    parsed = urlparse(url)
-    hostname = parsed.hostname or "unknown"
-    reason = exc.reason
-    if isinstance(reason, socket.gaierror):
-        message = reason.strerror or str(reason)
-        return f"DNS resolution failed for host={hostname}, url={url}: {message}"
-    if isinstance(reason, TimeoutError):
-        return f"connection timed out for host={hostname}, url={url}"
-    if isinstance(reason, OSError):
-        detail = reason.strerror or str(reason)
-        return f"connection failed for host={hostname}, url={url}: {detail}"
-    return f"request failed for host={hostname}, url={url}: {exc}"
-
-
-def fetch_url_bytes(url: str, *, timeout: int = 30, accept: str | None = None) -> bytes:
-    """Fetch raw bytes from a release URL with a fixed user agent."""
-    ensure_allowed_release_url(url)
-    headers = {"User-Agent": f"HostWatch-Agent/{AGENT_VERSION}"}
-    if accept:
-        headers["Accept"] = accept
-    req = request.Request(url, headers=headers, method="GET")
-    with request.urlopen(req, timeout=timeout) as response:
-        return response.read()
-
-
-def fetch_release_json(url: str) -> dict[str, Any]:
-    """Fetch and parse a JSON document from an allowed release endpoint."""
-    body = fetch_url_bytes(url, accept="application/vnd.github+json")
-    return json.loads(body.decode("utf8"))
 
 
 def run_pair(config: AgentConfig, port: int) -> None:
@@ -1437,6 +1382,9 @@ def run_pair(config: AgentConfig, port: int) -> None:
     pairing.approve()
     print("Pairing approved. Waiting for completion.")
     pairing.wait_until_closed()
+    if not pairing._consumed:
+        pairing.stop()
+        raise SystemExit("Pairing timed out. Start a new pairing session.")
     LOGGER.info("Pairing approved and completed")
     ssdp.stop()
     ssdp_responder.stop()
@@ -1444,208 +1392,10 @@ def run_pair(config: AgentConfig, port: int) -> None:
     description_server.stop()
 
 
-def get_agent_install_dir() -> Path:
-    """Return the install directory that contains the running agent."""
-    return Path(__file__).resolve().parent
-
-
-def get_agent_script_path() -> Path:
-    """Return the currently running agent script path."""
-    return Path(__file__).resolve()
-
-
-def get_public_key_path() -> Path:
-    """Return the trusted public key path for release verification."""
-    return RELEASE_PUBLIC_KEY_PATH
-
-
-def fetch_github_release(version: str | None = None) -> dict[str, Any]:
-    """Fetch GitHub release metadata for the latest or a tagged release."""
-    if version:
-        url = RELEASE_API_TAG_URL_TEMPLATE.format(tag=quote(normalize_version(version) or version, safe=""))
-    else:
-        url = RELEASE_API_LATEST_URL
-    return fetch_release_json(url)
-
-
-def select_release_asset(release: dict[str, Any], prefix: str, suffix: str) -> dict[str, Any]:
-    """Return a matching release asset from GitHub release metadata."""
-    for asset in release.get("assets", []):
-        name = asset.get("name")
-        if isinstance(name, str) and name.startswith(prefix) and name.endswith(suffix):
-            return asset
-    raise ValueError(f"missing release asset matching {prefix}*{suffix}")
-
-
-def verify_release_manifest_signature(manifest_path: Path, signature_path: Path) -> None:
-    """Verify a detached manifest signature with OpenSSL."""
-    public_key_path = get_public_key_path()
-    if not public_key_path.exists():
-        raise ValueError(f"release signing public key not found: {public_key_path}")
-    if not shutil.which("openssl"):
-        raise ValueError("openssl is required for release signature verification")
-    result = subprocess.run(
-        [
-            "openssl",
-            "dgst",
-            "-sha256",
-            "-verify",
-            str(public_key_path),
-            "-signature",
-            str(signature_path),
-            str(manifest_path),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if result.returncode != 0:
-        raise ValueError(summarize_command_output(result.stdout, result.stderr, "manifest signature verification failed"))
-
-
-def load_and_verify_release_manifest(
-    manifest_path: Path,
-    signature_path: Path,
-    *,
-    expected_version: str,
-) -> dict[str, Any]:
-    """Verify and load a signed release manifest."""
-    verify_release_manifest_signature(manifest_path, signature_path)
-    manifest = json.loads(manifest_path.read_text(encoding="utf8"))
-    version = normalize_version(manifest.get("version"))
-    if version != normalize_version(expected_version):
-        raise ValueError(f"manifest version mismatch: expected {expected_version}, got {version}")
-    if manifest.get("artifact_type") != RELEASE_ARTIFACT_TYPE:
-        raise ValueError(f"unexpected manifest artifact type: {manifest.get('artifact_type')}")
-    artifact = manifest.get("artifact")
-    if not isinstance(artifact, dict):
-        raise ValueError("manifest artifact block is missing")
-    artifact_url = artifact.get("url")
-    artifact_sha256 = artifact.get("sha256")
-    if not isinstance(artifact_url, str) or not isinstance(artifact_sha256, str):
-        raise ValueError("manifest artifact url/sha256 is missing")
-    ensure_allowed_release_url(artifact_url)
-    minimum_agent_version = manifest.get("minimum_agent_version")
-    if minimum_agent_version and compare_versions(AGENT_VERSION, minimum_agent_version) < 0:
-        raise ValueError(
-            f"this update requires at least agent {minimum_agent_version}, current agent is {AGENT_VERSION}"
-        )
-    return manifest
-
-
-def download_release_assets(version: str, temp_dir: Path) -> tuple[dict[str, Any], Path, Path, Path]:
-    """Download and verify signed release assets for one version."""
-    release = fetch_github_release(version)
-    manifest_asset = select_release_asset(release, RELEASE_MANIFEST_PREFIX, ".json")
-    signature_asset = select_release_asset(release, RELEASE_MANIFEST_PREFIX, ".sig")
-    tarball_asset = select_release_asset(release, RELEASE_TARBALL_PREFIX, ".tar.gz")
-
-    manifest_path = temp_dir / str(manifest_asset["name"])
-    signature_path = temp_dir / str(signature_asset["name"])
-    tarball_path = temp_dir / str(tarball_asset["name"])
-    manifest_path.write_bytes(fetch_url_bytes(str(manifest_asset["browser_download_url"])))
-    signature_path.write_bytes(fetch_url_bytes(str(signature_asset["browser_download_url"])))
-    manifest = load_and_verify_release_manifest(manifest_path, signature_path, expected_version=version)
-
-    tarball_path.write_bytes(fetch_url_bytes(str(manifest["artifact"]["url"]), timeout=120))
-    digest = hashlib.sha256(tarball_path.read_bytes()).hexdigest()
-    if digest != manifest["artifact"]["sha256"]:
-        raise ValueError("release tarball sha256 does not match the signed manifest")
-    return manifest, manifest_path, signature_path, tarball_path
-
-
-def extract_release_archive(tarball_path: Path, destination: Path) -> None:
-    """Safely extract the expected HostWatch release files from a tarball."""
-    destination.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(tarball_path, "r:gz") as archive:
-        members = archive.getmembers()
-        names = {Path(member.name).name for member in members if member.isfile()}
-        if names != RELEASE_REQUIRED_FILES:
-            raise ValueError(f"unexpected release archive contents: {sorted(names)}")
-        for member in members:
-            if not member.isfile():
-                raise ValueError("release archive contains unsupported non-file members")
-            member_name = Path(member.name).name
-            if member_name not in RELEASE_REQUIRED_FILES:
-                raise ValueError(f"release archive contains an unexpected file: {member.name}")
-            source = archive.extractfile(member)
-            if source is None:
-                raise ValueError(f"failed to extract {member.name}")
-            target = destination / member_name
-            with target.open("wb") as handle:
-                shutil.copyfileobj(source, handle)
-            os.chmod(target, 0o755 if member_name.endswith(".py") or member_name.endswith(".sh") else 0o644)
-
-
-def backup_current_agent_files(version: str) -> Path:
-    """Save a small backup of the currently installed agent files."""
-    backup_dir = RELEASE_BACKUP_DIR / f"{iso_timestamp(time.time()).replace(':', '-')}--{version}"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    install_dir = get_agent_install_dir()
-    for filename in RELEASE_REQUIRED_FILES:
-        source = install_dir / filename
-        if source.exists():
-            shutil.copy2(source, backup_dir / filename)
-    return backup_dir
-
-
-def replace_file_atomically(source: Path, destination: Path, mode: int) -> None:
-    """Replace one file atomically while preserving strict permissions."""
-    temp_path = destination.with_suffix(destination.suffix + ".tmp")
-    shutil.copy2(source, temp_path)
-    os.chmod(temp_path, mode)
-    os.replace(temp_path, destination)
-
-
-def install_release_files(extracted_dir: Path) -> None:
-    """Install extracted release files into the current agent directory."""
-    install_dir = get_agent_install_dir()
-    replace_file_atomically(extracted_dir / "hostwatch_agent.py", get_agent_script_path(), 0o755)
-    replace_file_atomically(extracted_dir / "install.sh", install_dir / "install.sh", 0o755)
-    replace_file_atomically(extracted_dir / "release_signing_public.pem", install_dir / "release_signing_public.pem", 0o644)
-
-
-def run_agent_update(config: AgentConfig, command_info: dict[str, Any]) -> dict[str, Any]:
-    """Download, verify, install, and restart into a signed agent release."""
-    requested_version = normalize_version(str(command_info.get("version") or "")) or None
-    try:
-        release = fetch_github_release(requested_version)
-        target_version = normalize_version(release.get("tag_name") or release.get("name") or requested_version)
-        if not target_version:
-            return {"status": "error", "message": "Could not determine the requested release version\n", "returncode": 1}
-        if compare_versions(target_version, AGENT_VERSION) <= 0:
-            return {
-                "status": "completed",
-                "message": f"Agent is already on {AGENT_VERSION}; no update required\n",
-                "returncode": 0,
-            }
-        send_command_event(config, command_info, "chunk", "running", f"Preparing signed agent update {AGENT_VERSION} -> {target_version}\n")
-        release_notes = release.get("body")
-        if isinstance(release_notes, str) and release_notes.strip():
-            send_command_event(config, command_info, "chunk", "running", "Release notes\n-------------\n" + release_notes.strip() + "\n")
-        with tempfile.TemporaryDirectory(prefix="hostwatch-agent-update-") as temp_dir_raw:
-            temp_dir = Path(temp_dir_raw)
-            send_command_event(config, command_info, "chunk", "running", f"Downloading signed release assets for {target_version}\n")
-            manifest, _manifest_path, _signature_path, tarball_path = download_release_assets(target_version, temp_dir)
-            send_command_event(config, command_info, "chunk", "running", "Verified manifest signature and archive checksum\n")
-            extracted_dir = temp_dir / "release"
-            extract_release_archive(tarball_path, extracted_dir)
-            backup_dir = backup_current_agent_files(target_version)
-            send_command_event(config, command_info, "chunk", "running", f"Backup saved to {backup_dir}\n")
-            install_release_files(extracted_dir)
-        send_command_event(config, command_info, "chunk", "running", f"Installed agent files for {target_version}\n")
-        LOGGER.info("Agent updated from %s to %s", AGENT_VERSION, target_version)
-        return {
-            "status": "completed",
-            "message": f"Agent updated to {target_version}. Restart scheduled.\n",
-            "returncode": 0,
-            "restart_service": True,
-            "target_version": target_version,
-        }
-    except (ValueError, OSError, error.URLError, TimeoutError, json.JSONDecodeError, tarfile.TarError, subprocess.SubprocessError) as exc:
-        LOGGER.exception("Signed agent update failed")
-        return {"status": "error", "message": f"Agent update failed: {exc}\n", "returncode": 1}
+def maintenance_call(config, command, name, value=""):
+    def output(text):
+        send_command_event(config, command, "chunk", "running", text)
+    return hw_helper.call(name, value, timeout=3900, output=output)
 
 
 def run_agent(config: AgentConfig) -> None:
@@ -1667,6 +1417,14 @@ def run_agent(config: AgentConfig) -> None:
     if collector._vpn_recovery.enabled:
         watchdog = threading.Thread(target=collector._vpn_recovery.run, name="vpn-watchdog", daemon=True)
         watchdog.start()
+    if MANAGED:
+        with tempfile.TemporaryFile(dir=DEFAULT_STATE_PATH.parent):
+            pass
+    hw_helper.notify_ready()
+    while MANAGED and Path("/run/hostwatch-migration.pending").exists():
+        if SHUTDOWN_EVENT.wait(0.5):
+            return
+    report_pending_upgrade(config, collector)
     LOGGER.info("Agent started for node '%s'", config.node_name)
     try:
         run_agent_loop(config, collector)
@@ -1677,27 +1435,40 @@ def run_agent(config: AgentConfig) -> None:
         LOGGER.info("Agent stopped")
 
 
+def report_pending_upgrade(config, collector):
+    pending = collector._state.get("pending_upgrade")
+    if not isinstance(pending, dict) or not valid_run_id(pending.get("run_id")):
+        return
+    success = pending.get("version") == AGENT_VERSION
+    message = f"Running agent {AGENT_VERSION}" if success else "Upgrade failed or rolled back"
+    if send_command_event(config, pending, "finished", "completed" if success else "error",
+                          message + "\n", returncode=0 if success else 1):
+        collector._state.set("pending_upgrade", None)
+
+
 def run_agent_loop(config: AgentConfig, collector: SystemMetricsCollector) -> None:
-    send_heartbeat(config)
-    send_metrics(config, collector.collect())
-    poll_commands(config, collector)
-
-    next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL_SECONDS
-    next_metrics = time.monotonic() + METRICS_INTERVAL_SECONDS
-    next_command_poll = time.monotonic() + COMMAND_POLL_INTERVAL_SECONDS
-
-    while not SHUTDOWN_EVENT.is_set():
-        now = time.monotonic()
-        if now >= next_heartbeat:
-            send_heartbeat(config)
-            next_heartbeat = now + HEARTBEAT_INTERVAL_SECONDS
-        if now >= next_metrics:
-            send_metrics(config, collector.collect())
-            next_metrics = now + METRICS_INTERVAL_SECONDS
-        if now >= next_command_poll:
-            poll_commands(config, collector)
-            next_command_poll = now + COMMAND_POLL_INTERVAL_SECONDS
-        SHUTDOWN_EVENT.wait(1)
+    next_heartbeat = next_metrics = next_command_poll = 0.0
+    pending = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+        while not SHUTDOWN_EVENT.is_set():
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                send_heartbeat(config)
+                next_heartbeat = now + HEARTBEAT_INTERVAL_SECONDS
+            if pending and pending.done():
+                try:
+                    pending.result()
+                except Exception:
+                    LOGGER.exception("Command worker failed")
+                pending = None
+            # Only one owner of the collector at a time.
+            if pending is None and now >= next_metrics:
+                send_metrics(config, collector.collect())
+                next_metrics = now + METRICS_INTERVAL_SECONDS
+            if pending is None and now >= next_command_poll:
+                pending = worker.submit(poll_commands, config, collector)
+                next_command_poll = now + COMMAND_POLL_INTERVAL_SECONDS
+            SHUTDOWN_EVENT.wait(1)
 
 
 def send_heartbeat(config: AgentConfig) -> None:
@@ -1725,6 +1496,33 @@ def send_metrics(config: AgentConfig, snapshot: dict[str, Any]) -> None:
         report_request_failure("metrics", exc)
 
 
+def acknowledge_delivery(config: AgentConfig, command: dict) -> bool:
+    """Persist acceptance before ACK; retry a lost ACK without executing twice."""
+    command_id = command.get("id")
+    if not valid_run_id(command_id):
+        return False
+    receipts = DEFAULT_STATE_PATH.with_suffix(".receipts")
+    try:
+        known = json.loads(receipts.read_text()) if receipts.exists() else []
+        fresh = command_id not in known
+        if fresh:
+            with tempfile.NamedTemporaryFile(dir=receipts.parent, delete=False) as handle:
+                handle.write(json.dumps([*known[-127:], command_id]).encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(handle.name, receipts)
+    except (OSError, ValueError, TypeError):
+        LOGGER.error("Cannot persist command receipt; refusing command")
+        return False
+    try:
+        send_json(config.command_result_webhook_url, {
+            "node_secret": config.node_secret, "event": "received", "command_id": command_id,
+        })
+    except (OSError, HostWatchRequestError) as exc:
+        report_request_failure("command receipt", exc)
+    return fresh
+
+
 def poll_commands(
     config: AgentConfig,
     collector: SystemMetricsCollector,
@@ -1739,7 +1537,21 @@ def poll_commands(
     if not command:
         return
 
+    if not isinstance(command, dict):
+        return
     command_type = command.get("type")
+    key = "target_run_id" if command_type == "fetch_command_output" else "run_id"
+    if not valid_run_id(command.get(key)):
+        LOGGER.warning("Discarded command with invalid run ID")
+        return
+    try:
+        deadline = datetime.fromisoformat(command.get("expires_at", ""))
+        if deadline.tzinfo is None or deadline.timestamp() <= time.time():
+            return
+    except (ValueError, TypeError, OverflowError):
+        return
+    if not acknowledge_delivery(config, command):
+        return
     LOGGER.info("Command received: %s", command_type)
     if command_type == "fetch_command_output":
         output = CommandOutputStore().read(command.get("target_run_id"))
@@ -1807,7 +1619,7 @@ def poll_commands(
         LOGGER.info("Command completed: refresh_bootloader_check")
         return
     if command_type == "set_eeprom_track":
-        result = run_set_eeprom_track(config, command)
+        result = maintenance_call(config, command, "track", str(command.get("track", "")))
         collector._state.set("bootloader", {})
         send_metrics(config, collector.collect())
         send_command_event(
@@ -1821,7 +1633,7 @@ def poll_commands(
         LOGGER.info("Command completed: set_eeprom_track status=%s", result["status"])
         return
     if command_type == "set_eeprom_flashrom":
-        result = run_set_eeprom_flashrom(config, command)
+        result = maintenance_call(config, command, "flashrom", str(command.get("use_flashrom", "")))
         collector._state.set("bootloader", {})
         send_metrics(config, collector.collect())
         send_command_event(
@@ -1852,7 +1664,7 @@ def poll_commands(
         LOGGER.info("Command completed: apt_upgrade status=%s", result["status"])
         return
     if command_type == "bootloader_upgrade":
-        result = run_bootloader_upgrade(config, command)
+        result = maintenance_call(config, command, "bootloader")
         if result["status"] == "completed":
             mark_bootloader_no_pending(collector, reboot_required=True)
         else:
@@ -1860,7 +1672,7 @@ def poll_commands(
         send_metrics(config, collector.collect())
         if result["status"] == "completed":
             send_command_event(config, command, "chunk", "running", "Triggering required reboot...\n")
-            reboot_result = run_power_command(privileged_command(["systemctl", "reboot", "--no-block"]), "Reboot triggered")
+            reboot_result = run_power_command(["systemctl", "reboot", "--no-block"], "Reboot triggered")
             if reboot_result["status"] != "completed":
                 result = {
                     "status": "error",
@@ -1884,18 +1696,13 @@ def poll_commands(
         LOGGER.info("Command completed: bootloader_upgrade status=%s", result["status"])
         return
     if command_type == "agent_update":
-        result = run_agent_update(config, command)
-        if result.get("status") == "completed" and result.get("restart_service"):
-            restart_result = schedule_service_restart(DEFAULT_SERVICE_NAME, delay_seconds=1)
-            if restart_result["status"] != "completed":
-                result = {
-                    "status": "error",
-                    "message": (
-                        f"Agent files were updated to {result.get('target_version') or 'the requested version'}, "
-                        f"but restart scheduling failed:\n{restart_result['message']}"
-                    ),
-                    "returncode": restart_result.get("returncode"),
-                }
+        collector._state.set("pending_upgrade", {
+            key: command.get(key) for key in ("id", "run_id", "type", "version")
+        })
+        result = maintenance_call(config, command, "agent_update", str(command.get("version", "")))
+        if result["status"] == "running":
+            return
+        collector._state.set("pending_upgrade", None)
         send_command_event(
             config,
             command,
@@ -1908,13 +1715,13 @@ def poll_commands(
         return
     if command_type == "reboot":
         send_command_event(config, command, "chunk", "running", "Triggering reboot...\n")
-        result = run_power_command(privileged_command(["systemctl", "reboot"]), "Reboot triggered")
+        result = run_power_command(["systemctl", "reboot"], "Reboot triggered")
         send_command_event(config, command, "finished", result["status"], result["message"], returncode=result.get("returncode"))
         LOGGER.info("Command completed: reboot status=%s", result["status"])
         return
     if command_type == "shutdown":
         send_command_event(config, command, "chunk", "running", "Triggering shutdown...\n")
-        result = run_power_command(privileged_command(["systemctl", "poweroff"]), "Shutdown triggered")
+        result = run_power_command(["systemctl", "poweroff"], "Shutdown triggered")
         send_command_event(config, command, "finished", result["status"], result["message"], returncode=result.get("returncode"))
         LOGGER.info("Command completed: shutdown status=%s", result["status"])
         return
@@ -1936,11 +1743,17 @@ def send_command_event(
     status: str,
     output: str,
     returncode: int | None = None,
-) -> None:
+) -> bool:
+    if HELPER_OUTPUT:
+        HELPER_OUTPUT(output)
+        return True
     if not config.command_result_webhook_url:
-        return
+        return False
     if event in {"started", "chunk", "finished"} and command.get("type") != "fetch_command_output":
-        CommandOutputStore().append(command, output)
+        try:
+            CommandOutputStore().append(command, output)
+        except OSError:
+            LOGGER.warning("Could not save local command output")
     payload: dict[str, Any] = {
         "node_secret": config.node_secret,
         "command_id": command.get("id"),
@@ -1954,8 +1767,10 @@ def send_command_event(
         payload["returncode"] = returncode
     try:
         send_json(config.command_result_webhook_url, payload)
+        return True
     except (error.URLError, TimeoutError, OSError, HostWatchRequestError) as exc:
         report_request_failure("command result", exc)
+        return False
 
 
 def format_vpn_recovery_history(history: Any) -> str:
@@ -2035,7 +1850,7 @@ def run_refresh_apt_check(
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
     send_command_event(config, command, "chunk", "running", "Refreshing APT package indexes\n")
-    update = run_streamed_command(config, command, privileged_command(["apt-get", "update"]), timeout=600, env=env)
+    update = run_streamed_command(config, command, ["apt-get", "update"], timeout=600, env=env)
     if update["returncode"] != 0:
         collector._apt_cache_checked_at = 0.0
         collector._state.set("apt", {})
@@ -2064,13 +1879,13 @@ def run_prepare_apt_update(
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
     send_command_event(config, command, "chunk", "running", "Refreshing APT package indexes\n")
-    update = run_streamed_command(config, command, privileged_command(["apt-get", "update"]), timeout=600, env=env)
+    update = run_streamed_command(config, command, ["apt-get", "update"], timeout=600, env=env)
     if update["returncode"] != 0:
         return {"status": "error", "message": "APT update snapshot failed during apt-get update\n", "returncode": update["returncode"]}
 
     send_command_event(config, command, "chunk", "running", "Collecting APT upgrade preview\n")
     preview = run_capture_command(
-        privileged_command(["apt-get", "upgrade", "--assume-no"]),
+        ["apt-get", "upgrade", "--assume-no"],
         timeout=600,
         env=env,
     )
@@ -2188,13 +2003,13 @@ def run_apt_upgrade(config: AgentConfig, command: dict[str, Any]) -> dict[str, A
             f"Skipping apt-get update because APT was refreshed less than {APT_UPDATE_FRESH_SECONDS // 60} minutes ago\n",
         )
     else:
-        update = run_streamed_command(config, command, privileged_command(["apt-get", "update"]), timeout=600, env=env)
+        update = run_streamed_command(config, command, ["apt-get", "update"], timeout=600, env=env)
         if update["returncode"] != 0:
             return {"status": "error", "message": "APT update failed\n", "returncode": update["returncode"]}
     upgrade = run_streamed_command(
         config,
         command,
-        privileged_command(["apt-get", "upgrade", "-y"]),
+        ["apt-get", "upgrade", "-y"],
         timeout=3600,
         env=env,
     )
@@ -2343,7 +2158,7 @@ def run_bootloader_upgrade(config: AgentConfig, command_info: dict[str, Any]) ->
             "message": "Bootloader firmware download/sync failed\n",
             "returncode": sync_result["returncode"],
         }
-    result = run_streamed_command(config, command_info, privileged_command([executable, "-a"]), timeout=900)
+    result = run_streamed_command(config, command_info, [executable, "-a"], timeout=900)
     status = "completed" if result["returncode"] == 0 else "error"
     return {"status": status, "message": "Bootloader upgrade completed\n" if status == "completed" else "Bootloader upgrade failed\n", "returncode": result["returncode"]}
 
@@ -2370,73 +2185,95 @@ def sync_raspberry_eeprom_firmware(config: AgentConfig, command_info: dict[str, 
         "running",
         f"Detected Raspberry Pi bootloader chip={chip}, track={track}\n",
     )
-    temp_dir = Path(tempfile.mkdtemp(prefix="hostwatch-rpi-eeprom-"))
-    tar_path = temp_dir / "rpi-eeprom-master.tar.gz"
     try:
-        send_command_event(config, command_info, "chunk", "running", f"Downloading {RPI_EEPROM_TARBALL_URL}\n")
-        with request.urlopen(RPI_EEPROM_TARBALL_URL, timeout=60) as response:
-            with tar_path.open("wb") as handle:
-                shutil.copyfileobj(response, handle)
-
-        send_command_event(config, command_info, "chunk", "running", "Extracting firmware archive\n")
-        with tarfile.open(tar_path, "r:gz") as archive:
-            archive.extractall(temp_dir)
-
-        root_dir = find_extracted_rpi_eeprom_root(temp_dir)
-        firmware_dir = root_dir / f"firmware-{chip}"
-        if not firmware_dir.is_dir():
-            send_command_event(config, command_info, "chunk", "error", f"Missing firmware directory: {firmware_dir}\n")
-            return {"returncode": 1}
-
-        dest_chip_dir = RPI_EEPROM_DEST_ROOT / f"bootloader-{chip}"
-        dest_chip_dir.mkdir(parents=True, exist_ok=True)
-        for release_track in RPI_EEPROM_TRACKS:
-            source_track_dir = firmware_dir / release_track
-            if not source_track_dir.is_dir():
-                send_command_event(
-                    config,
-                    command_info,
-                    "chunk",
-                    "error",
-                    f"Missing firmware track in archive: {source_track_dir}\n",
-                )
-                return {"returncode": 1}
-            dest_track_dir = dest_chip_dir / release_track
-            send_command_event(
-                config,
-                command_info,
-                "chunk",
-                "running",
-                f"Syncing {release_track} firmware to {dest_track_dir}\n",
-            )
-            if dest_track_dir.exists():
-                shutil.rmtree(dest_track_dir)
-            shutil.copytree(source_track_dir, dest_track_dir)
-
-        notes_source = firmware_dir / "release-notes.md"
-        if notes_source.exists():
-            shutil.copy2(notes_source, dest_chip_dir / "release-notes.md")
-            send_command_event(config, command_info, "chunk", "running", "Updated local release-notes.md\n")
-        else:
-            send_command_event(config, command_info, "chunk", "running", "Archive has no release-notes.md\n")
-    except (OSError, tarfile.TarError, error.URLError, TimeoutError) as exc:
+        if chip not in {"2711", "2712"}:
+            raise ValueError("Unsupported chip")
+        tree_url = "https://api.github.com/repos/raspberrypi/rpi-eeprom/git/trees/master?recursive=1"
+        with request.urlopen(tree_url, timeout=30) as response:
+            tree = json.loads(response.read(2_000_000))
+        if tree.get("truncated") is not False:
+            raise ValueError("Incomplete firmware tree")
+        dest = RPI_EEPROM_DEST_ROOT / f"bootloader-{chip}"
+        dest.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest) as work:
+            stage = Path(work)
+            send_command_event(config, command_info, "chunk", "running", "Checking official firmware files\n")
+            with request.urlopen(RPI_EEPROM_TARBALL_URL, timeout=60) as response:
+                stage_firmware(response, tree["tree"], chip, stage)
+            install_firmware(stage, dest)
+    except (OSError, ValueError, KeyError, tarfile.TarError, error.URLError, TimeoutError) as exc:
         send_command_event(config, command_info, "chunk", "error", f"Firmware sync failed: {exc}\n")
         return {"returncode": 1}
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+
 
     send_command_event(config, command_info, "chunk", "running", "Firmware files synced successfully\n")
     return {"returncode": 0}
 
 
-def find_extracted_rpi_eeprom_root(temp_dir: Path) -> Path:
-    candidates = [path for path in temp_dir.iterdir() if path.is_dir() and path.name.startswith("rpi-eeprom-")]
-    if candidates:
-        return candidates[0]
-    for path in temp_dir.iterdir():
-        if path.is_dir():
-            return path
-    raise OSError("could not locate extracted rpi-eeprom root directory")
+def stage_firmware(stream, entries: list[dict], chip: str, stage: Path) -> None:
+    """Copy only expected regular files matching the official Git tree."""
+    prefix = f"firmware-{chip}/"
+    allowed = re.compile(
+        r"release-notes\.md|(?:default|latest)/(?:pieeprom-\d{4}-\d{2}-\d{2}|recovery|vl805-[0-9a-f]+)\.bin"
+    )
+    expected = {}
+    for entry in entries:
+        name = entry["path"].removeprefix(prefix)
+        if entry["path"].startswith(prefix) and allowed.fullmatch(name):
+            if entry["mode"] != "100644":
+                raise ValueError("Unexpected firmware file mode")
+            expected[name] = entry["sha"]
+    for track in RPI_EEPROM_TRACKS:
+        if f"{track}/recovery.bin" not in expected or not any(
+            key.startswith(f"{track}/pieeprom-") for key in expected
+        ):
+            raise ValueError("Incomplete firmware track")
+        (stage / track).mkdir()
+    with tarfile.open(fileobj=stream, mode="r|gz") as archive:
+        for index, member in enumerate(archive):
+            if index > 4096 or member.offset_data + member.size > 768 * 1024**2:
+                raise ValueError("Firmware archive too large")
+            root = "rpi-eeprom-master/" + prefix
+            if not member.name.startswith(root):
+                continue
+            name = member.name[len(root):]
+            if not allowed.fullmatch(name):
+                continue
+            if not member.isfile() or not 0 < member.size <= 8 * 1024**2:
+                raise ValueError("Invalid firmware archive member")
+            with archive.extractfile(member) as source:
+                data = source.read()
+            # Git blob identity, not a publisher signature.
+            digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False)
+            if digest.hexdigest() != expected.pop(name, None):
+                raise ValueError("Firmware does not match the Git tree")
+            (stage / name).write_bytes(data)
+    if expected:
+        raise ValueError("Missing firmware files")
+
+
+def install_firmware(stage: Path, dest: Path) -> None:
+    """Swap validated tracks on the same filesystem and roll back on I/O errors."""
+    replaced = []
+    try:
+        for name in (*RPI_EEPROM_TRACKS, "release-notes.md"):
+            if not (stage / name).exists():
+                continue
+            target = dest / name
+            backup = stage / f"old-{name}"
+            if target.is_symlink():
+                raise ValueError("Unexpected firmware destination link")
+            if target.exists():
+                target.rename(backup)
+            replaced.append((target, backup))
+            (stage / name).rename(target)
+    except (OSError, ValueError):
+        for target, backup in reversed(replaced):
+            if target.exists():
+                target.rename(stage / target.name)
+            if backup.exists():
+                backup.rename(target)
+        raise
 
 
 def run_streamed_command(
@@ -2447,19 +2284,13 @@ def run_streamed_command(
     timeout: int,
     env: dict[str, str] | None = None,
 ) -> dict[str, int]:
-    if argv and argv[0] == "__hostwatch_root_required__":
-        send_command_event(
-            config,
-            command_info,
-            "chunk",
-            "error",
-            f"Cannot run {' '.join(argv[1:])}: root or passwordless sudo required\n",
-        )
-        return {"returncode": 127}
+    if os.geteuid() != 0:
+        return maintenance_call(config, command_info, hw_helper.operation(argv))
     send_command_event(config, command_info, "chunk", "running", f"$ {' '.join(argv)}\n")
     try:
         process = subprocess.Popen(
             argv,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -2488,14 +2319,7 @@ def run_streamed_command(
         time.sleep(0.05)
 
 
-def privileged_command(argv: list[str]) -> list[str]:
-    """Return a command that can perform privileged maintenance actions."""
-    if os.geteuid() == 0:
-        return argv
-    sudo = shutil.which("sudo")
-    if sudo:
-        return [sudo, "-n", *argv]
-    return ["__hostwatch_root_required__", *argv]
+
 
 
 def build_vpn_service_command(config: AgentConfig, action: str) -> list[str] | None:
@@ -2506,9 +2330,9 @@ def build_vpn_service_command(config: AgentConfig, action: str) -> list[str] | N
     if not re.fullmatch(r"[A-Za-z0-9_.@-]+", config.vpn_name):
         return None
     if config.vpn_type == "wireguard":
-        return privileged_command(["systemctl", action, f"wg-quick@{config.vpn_name}.service"])
+        return ["systemctl", action, f"wg-quick@{config.vpn_name}.service"]
     if config.vpn_type == "openvpn":
-        return privileged_command(["systemctl", action, f"openvpn-client@{config.vpn_name}.service"])
+        return ["systemctl", action, f"openvpn-client@{config.vpn_name}.service"]
     return None
 
 
@@ -2518,10 +2342,15 @@ def build_wireguard_show_command(config: AgentConfig) -> list[str] | None:
     if not re.fullmatch(r"[A-Za-z0-9_.@-]+", config.vpn_name):
         return None
     executable = shutil.which("wg") or "wg"
-    return privileged_command([executable, "show", config.vpn_name, "endpoints"])
+    return [executable, "show", config.vpn_name, "endpoints"]
 
 
 def ping_host(host: str | None, *, interface: str | None = None, timeout_seconds: int = 3) -> bool:
+    if MANAGED and os.geteuid() != 0:
+        reply = hw_helper.call("vpn_probe" if interface else "internet_probe", timeout=12)
+        if "reachable" not in reply:
+            raise OSError("VPN probe helper unavailable")
+        return reply["reachable"]
     target = (host or "").strip()
     if not target:
         return False
@@ -2586,11 +2415,12 @@ def test_internet_without_vpn(config: AgentConfig) -> dict[str, Any]:
 
 
 def run_capture_command(command: list[str], *, timeout: int = 10, env: dict[str, str] | None = None) -> dict[str, Any]:
-    if command and command[0] == "__hostwatch_root_required__":
-        return {"status": "error", "stdout": "", "stderr": "root or passwordless sudo required", "returncode": 127}
+    if os.geteuid() != 0:
+        return hw_helper.call(hw_helper.operation(command), timeout=timeout + 10)
     try:
         result = subprocess.run(
             command,
+            stdin=subprocess.DEVNULL,
             check=False,
             capture_output=True,
             text=True,
@@ -2707,12 +2537,11 @@ def parse_apt_history_timestamp(value: str) -> str | None:
 
 
 def run_power_command(command: list[str], success_message: str, *, timeout: int = 30) -> dict[str, Any]:
-    if command and command[0] == "__hostwatch_root_required__":
-        return {
-            "status": "error",
-            "message": f"{success_message} failed: root or passwordless sudo required\n",
-            "returncode": 127,
-        }
+    if os.geteuid() != 0:
+        result = hw_helper.call(hw_helper.operation(command), timeout=timeout + 10)
+        if result["status"] == "completed":
+            result["message"] = success_message + "\n"
+        return result
     try:
         subprocess.run(
             command,
@@ -2732,34 +2561,7 @@ def run_power_command(command: list[str], success_message: str, *, timeout: int 
         return {"status": "error", "message": f"{success_message} failed: {exc}\n", "returncode": 127}
 
 
-def schedule_service_restart(service_name: str, *, delay_seconds: int = 1) -> dict[str, Any]:
-    """Schedule a delayed systemd restart so the current process can report completion first."""
-    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", service_name):
-        return {"status": "error", "message": f"Invalid service name: {service_name}\n", "returncode": 2}
-    command = privileged_command(
-        [
-            "/bin/sh",
-            "-c",
-            f"sleep {delay_seconds}; exec systemctl restart {service_name}",
-        ]
-    )
-    if command and command[0] == "__hostwatch_root_required__":
-        return {
-            "status": "error",
-            "message": f"Scheduling restart of {service_name} failed: root or passwordless sudo required\n",
-            "returncode": 127,
-        }
-    try:
-        subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        return {"status": "completed", "message": f"Restart of {service_name} scheduled\n", "returncode": 0}
-    except (OSError, subprocess.SubprocessError, FileNotFoundError) as exc:
-        return {"status": "error", "message": f"Scheduling restart of {service_name} failed: {exc}\n", "returncode": 127}
+
 
 
 def report_request_failure(kind: str, exc: Exception) -> None:
@@ -2767,7 +2569,8 @@ def report_request_failure(kind: str, exc: Exception) -> None:
     if SHUTDOWN_EVENT.is_set():
         LOGGER.debug("Ignoring %s failure during shutdown: %s", kind, exc)
         return
-    print(f"[hostwatch-agent] {kind} failed: {exc}")
+    detail = str(exc) if isinstance(exc, HostWatchRequestError) else type(exc).__name__
+    print(f"[hostwatch-agent] {kind} failed: {detail}", flush=True)
 
 
 def summarize_command_output(stdout: str | None, stderr: str | None, fallback: str) -> str:
@@ -2779,7 +2582,7 @@ def summarize_command_output(stdout: str | None, stderr: str | None, fallback: s
 
 
 def create_pairing_code() -> str:
-    return f"{int(time.time() * 1000) % 1000000:06d}"
+    return secrets.token_hex(16)
 
 
 def default_node_name() -> str:
@@ -2910,6 +2713,13 @@ def detect_virtualization(config: AgentConfig) -> str | None:
     return "none"
 
 
+def read_eeprom_status(command):
+    if MANAGED and os.geteuid() != 0:
+        reply = hw_helper.call("eeprom_status")
+        return subprocess.CompletedProcess([command], reply["returncode"], reply["stdout"], reply["stderr"])
+    return subprocess.run([command], check=False, capture_output=True, text=True, timeout=10)
+
+
 def detect_raspberry_bootloader_status(config: AgentConfig) -> str | None:
     if config.hardware_profile == "vm":
         return None
@@ -2917,13 +2727,7 @@ def detect_raspberry_bootloader_status(config: AgentConfig) -> str | None:
     if not command:
         return None
     try:
-        result = subprocess.run(
-            [command],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        result = read_eeprom_status(command)
     except (subprocess.SubprocessError, FileNotFoundError):
         return None
 
@@ -3043,13 +2847,7 @@ def detect_raspberry_chip_and_track(config: AgentConfig) -> tuple[str | None, st
     command = shutil.which("rpi-eeprom-update")
     if command:
         try:
-            result = subprocess.run(
-                [command],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
+            result = read_eeprom_status(command)
         except (subprocess.SubprocessError, FileNotFoundError):
             result = None
         if result is not None:
@@ -3189,13 +2987,7 @@ def get_installed_bootloader_epoch() -> int:
     if not command:
         return 0
     try:
-        result = subprocess.run(
-            [command],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        result = read_eeprom_status(command)
     except (subprocess.SubprocessError, FileNotFoundError):
         return 0
     for line in result.stdout.splitlines():
@@ -3979,7 +3771,7 @@ def restart_agent_service_if_running() -> str:
         return f"Configuration saved. Could not check {service_name}: {exc}"
     if active.returncode != 0:
         return "Configuration saved. Restart the agent manually if it is not running under systemd."
-    result = run_power_command(privileged_command(["systemctl", "restart", service_name]), f"Restarting {service_name}")
+    result = run_power_command(["systemctl", "restart", service_name], f"Restarting {service_name}")
     if result["status"] == "completed":
         return f"Configuration saved. {service_name} was restarted to apply the changes."
     return f"Configuration saved. Restart required to apply changes: {result['message'].strip()}"
@@ -4092,12 +3884,22 @@ def platform_python_version() -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="HostWatch agent")
-    parser.add_argument("mode", nargs="?", default="run", choices=["run", "pair", "config"])
+    parser.add_argument("mode", nargs="?", default="run", choices=["run", "pair", "config", "helper", "check", "normalize"])
+    parser.add_argument("--expected-version")
     parser.add_argument("--port", type=int, default=DEFAULT_PAIRING_PORT)
     parser.add_argument("--guided", action="store_true", help="Use the guided configuration flow for config mode")
     args = parser.parse_args()
 
+    if args.mode == "check":
+        if args.expected_version != AGENT_VERSION:
+            raise SystemExit("Incorrect staged version")
+        return
     config = load_config()
+    if args.mode == "normalize":
+        return
+    if args.mode == "helper":
+        hw_helper.serve(sys.modules[__name__], config)
+        return
     if args.mode == "config":
         if args.guided:
             configure_agent_guided(config)
@@ -4107,6 +3909,8 @@ def main() -> None:
     if args.mode == "pair":
         run_pair(config, args.port)
         return
+    if os.geteuid() == 0:
+        raise SystemExit("Run the monitoring service as the hostwatch user")
     run_agent(config)
 
 

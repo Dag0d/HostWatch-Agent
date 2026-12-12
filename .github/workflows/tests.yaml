@@ -12,8 +12,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - run: python -m pip install cryptography
       - run: python -m unittest discover -s tests -v
       - run: bash -n agent/install.sh
+      - name: Validate generated systemd units
+        shell: bash
+        run: |
+          source agent/install.sh
+          HELPER_SOCKET="$RUNNER_TEMP/hostwatch-maintenance.socket"
+          HELPER_UNIT="$RUNNER_TEMP/hostwatch-maintenance@.service"
+          SERVICE_PATH="$RUNNER_TEMP/hostwatch-agent.service"
+          BIN_PATH=/usr/bin/true
+          write_units
+          systemd-analyze verify "$HELPER_SOCKET" "$HELPER_UNIT" "$SERVICE_PATH"
+      - name: Exercise rollback and migration on the disposable VM
+        if: github.event_name == 'push' && runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+          sudo env HOSTWATCH_DISPOSABLE_CI=yes /usr/bin/python3 scripts/test_systemd_migration.py

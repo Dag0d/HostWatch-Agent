@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import io
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,9 @@ from pathlib import Path
 
 RELEASE_FILES = (
     "hostwatch_agent.py",
+    "hw_transport.py",
+    "hw_helper.py",
+    "hw_update.py",
     "install.sh",
     "release_signing_public.pem",
 )
@@ -37,8 +41,20 @@ def main() -> int:
     tarball_path = output_dir / tarball_name
     manifest_path = output_dir / manifest_name
 
+    bridge = args.version == "2026.12.3"
     with tarfile.open(tarball_path, "w:gz") as archive:
         for filename in RELEASE_FILES:
+            if bridge and filename.startswith("hw_"):
+                continue
+            if bridge and filename == "hostwatch_agent.py":
+                data = ((agent_dir / "hw_update.py").read_bytes() + b"\n"
+                        + (repo_root / "scripts/bridge.py").read_bytes())
+                compile(data, filename, "exec")
+                member = tarfile.TarInfo(filename)
+                member.mode = 0o755
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+                continue
             archive.add(agent_dir / filename, arcname=filename)
 
     sha256 = hashlib.sha256(tarball_path.read_bytes()).hexdigest()
@@ -52,7 +68,7 @@ def main() -> int:
         "artifact_type": "agent",
         "version": args.version,
         "published_at": datetime.now(timezone.utc).isoformat(),
-        "minimum_agent_version": args.minimum_agent_version,
+        "minimum_agent_version": "2026.4.1" if bridge else args.minimum_agent_version,
         "breaking_update": False,
         "artifact": {
             "filename": tarball_name,

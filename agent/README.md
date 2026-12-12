@@ -9,6 +9,7 @@ The Home Assistant integration lives separately at:
 The agent requires only:
 
 - `python3`
+- `python3-cryptography` with AES-GCM support
 - `openssl`
 - SSDP works without extra packages
 
@@ -32,11 +33,12 @@ sudo ./install.sh --remove
 The installer:
 
 - copies the agent to `/opt/hostwatch`
-- installs `hostwatch_agent.py`, `install.sh`, and `release_signing_public.pem`
+- installs the Python entry point, transport, helper and update modules, installer and trusted public key
 - writes the configuration to `/etc/hostwatch/agent.json`
 - writes cache and state data to `/var/lib/hostwatch/agent.state.json`
 - creates `/usr/local/bin/hostwatch-agent`
-- installs and starts `hostwatch-agent.service`
+- installs the hostwatch system account and starts the restricted monitor plus the private maintenance socket
+- leaves configuration under root ownership and grants the monitor write access to its state directory only
 - runs interactive configuration and pairing
 
 After installation, the agent starts automatically after every boot.
@@ -49,6 +51,18 @@ The agent configuration file is self-healing:
 
 When `python3 hostwatch_agent.py config` or `python3 hostwatch_agent.py config --guided` saves changes on a systemd-based host, the tool also tries to restart `hostwatch-agent.service` immediately so the new configuration becomes active without a manual reboot.
 Saving now validates the full configuration first and prints clear errors if required fields are missing, for example when `connectionStyle` is set to `vpn` without a tunnel name or health host.
+
+Install HostWatch integration 2026.12.3 or later first. Select Install on the
+agent update entity. Standard root-managed systemd installations use the signed
+2026.12.3 bridge to reach 2026.12.4. The bridge checks system Python (3.10+)
+and installs python3-cryptography through existing APT sources only if needed.
+No new pairing is required. Custom paths and nonstandard service accounts
+require a manual installer update. Check the hostwatch-v2-migration journal if
+the old agent remains installed. For a later selected release, HA queues that
+exact version once secure metrics arrive within one hour of the request.
+For fresh pairing or reconfiguration, enter the entire one-time code shown
+in the agent terminal. Re-pair to rotate any previously exposed credentials.
+Use HTTPS where possible: v2 protects payloads, not HTTP paths or metadata.
 
 An update with `--update` stops a running `hostwatch-agent.service`, replaces the agent, wrapper, and systemd unit, keeps `/etc/hostwatch/agent.json` and `/var/lib/hostwatch/agent.state.json` unchanged, and starts the service again afterwards. It does not trigger a new pairing flow.
 
@@ -77,7 +91,7 @@ With a custom SSH port:
 ./install.sh --remote admin@example-host:2222 --ssh-key ~/.ssh/id_ed25519
 ```
 
-The local machine needs only `ssh` and `scp`. The target host needs `python3`, `openssl`, and `systemd`.
+The local machine needs only SSH and SCP. Install Python 3, python3-cryptography, OpenSSL and systemd on the target.
 
 ## Useful Options
 

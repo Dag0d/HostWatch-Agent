@@ -28,9 +28,10 @@ It is intentionally not a remote shell and does not accept arbitrary commands.
 
 ## Installation
 
-Quick start on a target host:
+Quick start on a Debian-based host with the current HA integration:
 
 ```sh
+sudo apt install python3-cryptography
 cd agent
 sudo ./install.sh
 ```
@@ -48,6 +49,20 @@ The Home Assistant integration queries these releases and exposes them through a
 - `hostwatch-agent-manifest-<version>.sig`
 
 More detail is in [`docs/agent_updates.md`](docs/agent_updates.md).
+
+## Maintenance safeguards
+
+The agent accepts only 32-character lowercase hexadecimal run IDs. It rejects
+expired or undated commands. Upgrade Home Assistant's HostWatch integration
+to 2026.12.3 or later first. Keep the system clock synchronized. Webhook failures report
+the host without the private URL or response body. Remote installation uses a
+private temporary directory; `--remote-dir` selects its existing parent.
+
+Raspberry Pi EEPROM sync checks the current official GitHub tree and stages only
+regular firmware files for the detected chip and the default and latest tracks.
+Missing files, mismatched Git blob IDs or an unavailable API abort the sync.
+This checks consistency, not publisher identity: both sources depend on GitHub.
+No older snapshot is substituted when verification fails.
 
 ## Related Repository
 

@@ -14,6 +14,9 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 AGENT_SOURCE=${HOSTWATCH_AGENT_SOURCE:-"$SCRIPT_DIR/hostwatch_agent.py"}
 RELEASE_PUBLIC_KEY_SOURCE=${HOSTWATCH_RELEASE_PUBLIC_KEY_SOURCE:-"$SCRIPT_DIR/release_signing_public.pem"}
 
+MODULES=(hw_helper.py hw_update.py hw_transport.py)
+HELPER_SOCKET=/etc/systemd/system/hostwatch-maintenance.socket
+HELPER_UNIT=/etc/systemd/system/hostwatch-maintenance@.service
 REMOTE_HOST=""
 REMOTE_SSH_KEY=""
 REMOTE_SSH_PORT="22"
@@ -49,7 +52,7 @@ Options:
   --remote USER@HOST       Copy installer and agent to a remote Linux host and install there
   --ssh-key PATH           SSH private key for remote mode
   --ssh-port PORT          SSH port for remote mode (default: 22)
-  --remote-dir PATH        Temporary remote install dir (default: /tmp/hostwatch-install-\$PID)
+  --remote-dir PATH        Existing parent for a private staging directory (default: /tmp)
   --install-dir PATH       Agent install directory (default: /opt/hostwatch)
   --config-dir PATH        Config directory (default: /etc/hostwatch)
   --state-dir PATH         State directory (default: /var/lib/hostwatch)
@@ -192,7 +195,7 @@ normalize_remote_host() {
   esac
 }
 
-remote_install() {
+remote_install() (
   require_command ssh
   require_command scp
   [ -f "$AGENT_SOURCE" ] || die "Agent source not found: $AGENT_SOURCE"
@@ -206,17 +209,25 @@ remote_install() {
     scp_args+=(-i "$REMOTE_SSH_KEY")
   fi
 
-  if [ -z "$REMOTE_DIR" ]; then
-    REMOTE_DIR="/tmp/hostwatch-install-$(date +%s)-$$"
-  fi
-
-  log "Creating remote install directory $REMOTE_DIR on $REMOTE_HOST"
-  ssh "${ssh_args[@]}" "$REMOTE_HOST" "mkdir -p $(printf '%q' "$REMOTE_DIR")"
+  local parent=${REMOTE_DIR:-/tmp}
+  [[ "$parent" =~ ^/[a-zA-Z0-9_./-]+$ ]] || die "Invalid remote parent directory"
+  [[ "$REMOTE_HOST" != -* ]] || die "Invalid remote host"
+  REMOTE_DIR=$(ssh "${ssh_args[@]}" "$REMOTE_HOST" "mktemp -d '$parent/hostwatch-install.XXXXXXXXXX'")
+  local suffix=${REMOTE_DIR##*.}
+  [[ "$REMOTE_DIR" == "$parent/hostwatch-install.$suffix" && "$suffix" =~ ^[a-zA-Z0-9]{10}$ ]] || die "Unexpected staging path"
+  cleanup_remote() {
+    ssh "${ssh_args[@]}" "$REMOTE_HOST" "cd '$REMOTE_DIR' && rm -f install.sh hostwatch_agent.py release_signing_public.pem hw_helper.py hw_update.py hw_transport.py && rmdir '$REMOTE_DIR'" || log "Could not remove remote staging files"
+  }
+  trap cleanup_remote EXIT
 
   log "Copying installer, agent, and signing key to $REMOTE_HOST"
   scp "${scp_args[@]}" "$0" "$REMOTE_HOST:$REMOTE_DIR/install.sh"
   scp "${scp_args[@]}" "$AGENT_SOURCE" "$REMOTE_HOST:$REMOTE_DIR/hostwatch_agent.py"
   scp "${scp_args[@]}" "$RELEASE_PUBLIC_KEY_SOURCE" "$REMOTE_HOST:$REMOTE_DIR/release_signing_public.pem"
+
+  for module in "${MODULES[@]}"; do
+    scp "${scp_args[@]}" "$SCRIPT_DIR/$module" "$REMOTE_HOST:$REMOTE_DIR/$module"
+  done
 
   local remote_args=(
     --local
@@ -234,7 +245,7 @@ remote_install() {
   log "Running remote installer. Pairing/config prompts will appear below."
   ssh -t "${ssh_args[@]}" "$REMOTE_HOST" \
     "cd $(printf '%q' "$REMOTE_DIR") && if [ \"\$(id -u)\" -eq 0 ]; then bash ./install.sh $(quote_args "${remote_args[@]}"); elif command -v sudo >/dev/null 2>&1; then sudo bash ./install.sh $(quote_args "${remote_args[@]}"); else echo '[hostwatch-install] ERROR: remote install needs root or sudo' >&2; exit 1; fi"
-}
+)
 
 ensure_root() {
   if [ "$(id -u)" -eq 0 ]; then
@@ -247,8 +258,13 @@ ensure_root() {
 
 check_local_prerequisites() {
   require_command python3
+  /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' 2>/dev/null ||
+    die "Install python3-cryptography before installing or updating HostWatch"
   require_command openssl
   require_command systemctl
+  for module in "${MODULES[@]}"; do
+    [ -f "$SCRIPT_DIR/$module" ] || die "Missing $module"
+  done
   [ -d /run/systemd/system ] || die "This installer target needs Linux with systemd"
   [ -f "$AGENT_SOURCE" ] || die "Agent source not found: $AGENT_SOURCE"
   [ -f "$RELEASE_PUBLIC_KEY_SOURCE" ] || die "Release signing public key not found: $RELEASE_PUBLIC_KEY_SOURCE"
@@ -278,7 +294,8 @@ remove_installation() {
   fi
 
   log "Removing systemd service $SERVICE_PATH"
-  rm -f "$SERVICE_PATH"
+  systemctl disable --now hostwatch-maintenance.socket || true
+  rm -f "$SERVICE_PATH" "$HELPER_SOCKET" "$HELPER_UNIT"
   systemctl daemon-reload
   systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
 
@@ -294,19 +311,36 @@ remove_installation() {
   log "Removing state directory $STATE_DIR"
   rm -rf "$STATE_DIR"
 
+  if [ -f /etc/hostwatch-agent.created-user ]; then
+    userdel hostwatch
+    rm -f /etc/hostwatch-agent.created-user
+  fi
   log "Removal complete"
 }
 
 install_files() {
+  if ! id hostwatch >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin hostwatch
+    touch /etc/hostwatch-agent.created-user
+  fi
+  [ -f /etc/hostwatch-agent.created-user ] || die "Refusing to reuse an unmanaged hostwatch account"
   log "Installing agent to $INSTALL_DIR"
-  install -d -m 0755 "$INSTALL_DIR"
+  install -d -o root -g root -m 0755 "$INSTALL_DIR"
   install -m 0755 "$AGENT_SOURCE" "$INSTALL_DIR/hostwatch_agent.py"
+  for module in "${MODULES[@]}"; do
+    install -m 0644 "$SCRIPT_DIR/$module" "$INSTALL_DIR/$module"
+  done
   install -m 0644 "$0" "$INSTALL_DIR/install.sh"
   install -m 0644 "$RELEASE_PUBLIC_KEY_SOURCE" "$INSTALL_DIR/release_signing_public.pem"
 
   log "Creating config/state directories"
-  install -d -m 0700 "$CONFIG_DIR"
-  install -d -m 0700 "$STATE_DIR"
+  install -d -o root -g hostwatch -m 0750 "$CONFIG_DIR"
+  if [ -f "$CONFIG_PATH" ]; then
+    chown root:hostwatch "$CONFIG_PATH"
+    chmod 0640 "$CONFIG_PATH"
+  fi
+  install -d -o hostwatch -g hostwatch -m 0700 "$STATE_DIR"
+  chown -Rh hostwatch:hostwatch "$STATE_DIR"
 
   log "Installing wrapper to $BIN_PATH"
   install -d -m 0755 "$(dirname "$BIN_PATH")"
@@ -314,20 +348,73 @@ install_files() {
 #!/usr/bin/env sh
 export HOSTWATCH_CONFIG_PATH="$CONFIG_PATH"
 export HOSTWATCH_STATE_PATH="$STATE_PATH"
-exec python3 "$INSTALL_DIR/hostwatch_agent.py" "\$@"
+export HOSTWATCH_MANAGED=1
+exec /usr/bin/python3 -I "$INSTALL_DIR/hostwatch_agent.py" "\$@"
 EOF
   chmod 0755 "$BIN_PATH"
 
   log "Installing systemd service to $SERVICE_PATH"
+  write_units
+  systemctl daemon-reload
+}
+
+write_units() {
+  cat >"$HELPER_SOCKET" <<EOF
+[Unit]
+Description=HostWatch local maintenance socket
+
+[Socket]
+ListenStream=/run/hostwatch-maintenance.sock
+Accept=yes
+SocketMode=0600
+SocketUser=hostwatch
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+EOF
+  cat >"$HELPER_UNIT" <<EOF
+[Unit]
+Description=HostWatch maintenance request
+
+[Service]
+ExecStart=$BIN_PATH helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Environment=HOSTWATCH_SERVICE_NAME=$SERVICE_NAME
+Environment=DEBIAN_FRONTEND=noninteractive
+Environment=LC_ALL=C
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeMaxSec=4200
+EOF
   cat >"$SERVICE_PATH" <<EOF
 [Unit]
 Description=HostWatch Agent
 Documentation=https://github.com/Dag0d/HostWatch-Agent
-After=network-online.target
+After=network-online.target hostwatch-maintenance.socket
+Requires=hostwatch-maintenance.socket
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=60
+User=hostwatch
+Group=hostwatch
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=$STATE_DIR
 Environment=HOSTWATCH_CONFIG_PATH=$CONFIG_PATH
 Environment=HOSTWATCH_STATE_PATH=$STATE_PATH
 Environment=HOSTWATCH_LOG_LEVEL=INFO
@@ -339,8 +426,6 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 EOF
-
-  systemctl daemon-reload
 }
 
 configure_and_pair() {
@@ -361,6 +446,7 @@ enable_service() {
     return
   fi
   log "Enabling and starting $SERVICE_NAME"
+  systemctl enable --now hostwatch-maintenance.socket
   systemctl enable --now "$SERVICE_NAME"
   systemctl --no-pager --full status "$SERVICE_NAME" || true
 }
@@ -378,12 +464,16 @@ local_install() {
   fi
   stop_service_if_running
   install_files
+  "$BIN_PATH" normalize
   configure_and_pair
   enable_service
   log "Installation complete"
   log "View logs with: journalctl -u $SERVICE_NAME -f"
 }
 
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
 parse_args "$@"
 if [ "$LOCAL_MODE" -eq 0 ]; then
   remote_install

@@ -24,6 +24,12 @@ The agent runs on Linux hosts and:
 - prepares explicit APT upgrade snapshots for the Home Assistant APT packages update entity
 - installs signed agent updates from this repository's GitHub Releases
 
+The installed APT version is the latest recorded end time of a completed transaction
+with upgraded packages and no logged error. The agent checks local APT history
+(including rotated and gzip logs) on each metrics cycle, reusing unchanged file
+results. Manual and unattended upgrades count; index refreshes and no-op upgrades
+do not. Without readable evidence the installed version is unknown.
+
 It is intentionally not a remote shell and does not accept arbitrary commands.
 
 ## Installation

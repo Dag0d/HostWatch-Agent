@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026.12.5
+
+- Derive the installed APT version from the latest completed package upgrade in local APT history, including rotated and compressed logs.
+- Detect manual and unattended upgrades on the next metrics cycle. Ignore failed and empty transactions and report an unknown version when no upgrade is recorded.
+- Recount pending packages after HostWatch upgrades instead of assuming none remain.
+
 ## 2026.12.4
 
 - Run monitoring under a dedicated account with a restricted systemd unit and fixed maintenance operations over a private Unix socket.

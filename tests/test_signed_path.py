@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from agent.hostwatch_agent import AGENT_VERSION
+
 
 class SignedPathTest(unittest.TestCase):
     def test_signed_path(self):
@@ -23,7 +25,7 @@ class SignedPathTest(unittest.TestCase):
             public = folder / "release_signing_public.pem"
             subprocess.run(["openssl", "genrsa", "-out", private, "2048"], check=True, capture_output=True)
             subprocess.run(["openssl", "rsa", "-in", private, "-pubout", "-out", public], check=True, capture_output=True)
-            for version in ("2026.12.3", "2026.12.4"):
+            for version in ("2026.12.3", AGENT_VERSION):
                 module = runpy.run_path(str(script))["download_release_assets"].__globals__
                 dist = folder / version
                 subprocess.run([sys.executable, "scripts/build_agent_release.py", "--version", version,
@@ -36,7 +38,7 @@ class SignedPathTest(unittest.TestCase):
                 def fetch(url, **kwargs):
                     return (dist / url.split("/")[-1]).read_bytes()
                 args = [version, folder]
-                if version == "2026.12.4":
+                if version == AGENT_VERSION:
                     args.append("2026.12.3")
                 with patch.dict(module, fetch_github_release=lambda _: release, fetch_url_bytes=fetch):
                     _, _, _, archive = module["download_release_assets"](*args)
@@ -46,4 +48,4 @@ class SignedPathTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         module["download_release_assets"](*args)
                 script.write_bytes((stage / script.name).read_bytes())
-            self.assertIn("2026.12.4", script.read_text())
+            self.assertIn(f'AGENT_VERSION = "{AGENT_VERSION}"', script.read_text().splitlines())

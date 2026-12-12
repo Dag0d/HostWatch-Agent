@@ -29,8 +29,10 @@ import threading
 import time
 import tarfile
 import uuid
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 # Installed entry points use isolated Python; import only root-owned siblings.
@@ -49,7 +51,7 @@ from typing import Any
 from urllib import error, request
 from urllib.parse import urlparse
 
-AGENT_VERSION = "2026.12.4"
+AGENT_VERSION = "2026.12.5"
 DEFAULT_CONFIG_PATH = Path(os.environ.get("HOSTWATCH_CONFIG_PATH", "/etc/hostwatch/agent.json"))
 DEFAULT_STATE_PATH = Path(os.environ.get("HOSTWATCH_STATE_PATH", str(DEFAULT_CONFIG_PATH.with_suffix(".state.json"))))
 DEFAULT_SERVICE_NAME = os.environ.get("HOSTWATCH_SERVICE_NAME", "hostwatch-agent.service")
@@ -553,18 +555,15 @@ class SystemMetricsCollector:
             }
         cached = self._state.get("apt", {})
         cached_checked_at = cached.get("checked_at")
-        last_upgraded_at = cached.get("last_upgraded_at")
-        if not isinstance(last_upgraded_at, str):
-            last_upgraded_at = read_last_apt_upgrade_at()
+        last_upgraded_at = read_last_apt_upgrade_at()
+        if cached.get("last_upgraded_at") != last_upgraded_at:
+            cached = {}
+            self._apt_cache_checked_at = 0.0
         checked_epoch = parse_iso_timestamp(cached_checked_at) if isinstance(cached_checked_at, str) else 0.0
         if cached and checked_epoch:
             self._apt_cache_checked_at = checked_epoch
             self._apt_cache_count = cached.get("upgradable_count")
         if cached and not is_apt_check_due(cached_checked_at):
-            if cached.get("last_upgraded_at") != last_upgraded_at:
-                cached = dict(cached)
-                cached["last_upgraded_at"] = last_upgraded_at
-                self._state.set("apt", cached)
             return {
                 "apt": cached,
                 "apt_update": self._collect_apt_update_snapshot(last_upgraded_at),
@@ -581,22 +580,7 @@ class SystemMetricsCollector:
                 ,
                 "apt_update": self._collect_apt_update_snapshot(last_upgraded_at),
             }
-        try:
-            result = subprocess.run(
-                ["apt", "list", "--upgradable"],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            lines = [
-                line.strip()
-                for line in result.stdout.splitlines()
-                if line.strip() and not line.startswith("Listing...")
-            ]
-            self._apt_cache_count = len(lines)
-        except (subprocess.SubprocessError, FileNotFoundError):
-            self._apt_cache_count = None
+        self._apt_cache_count = count_upgradable_packages()
         self._apt_cache_checked_at = now
         payload = {
             "supported": True,
@@ -623,7 +607,8 @@ class SystemMetricsCollector:
             payload["updates_available"] = False
             payload["upgradable_count"] = 0
             payload["preview"] = None
-            self._state.set("apt_update", payload)
+            if payload != cached:
+                self._state.set("apt_update", payload)
             return payload
         if (
             payload.get("updates_available") is True
@@ -633,7 +618,7 @@ class SystemMetricsCollector:
             payload["checked_at"] = last_upgraded_at
             payload["updates_available"] = False
             payload["upgradable_count"] = 0
-            payload["preview"] = "No packages are currently pending upgrade.\n"
+            payload["preview"] = None
             self._state.set("apt_update", payload)
         return payload
 
@@ -1648,10 +1633,11 @@ def poll_commands(
         return
     if command_type == "apt_upgrade":
         result = run_apt_upgrade(config, command)
+        # Recount even after partial failures. A successful command can be a no-op.
+        collector._apt_cache_checked_at = 0.0
+        collector._state.set("apt", {})
         if result["status"] == "completed":
-            mark_apt_no_updates(collector)
-        else:
-            collector._apt_cache_checked_at = 0.0
+            collector._state.set("apt_update", {})
         send_metrics(config, collector.collect())
         send_command_event(
             config,
@@ -1979,9 +1965,12 @@ def count_upgradable_packages() -> int | None:
             check=False,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=10,
+            env={**os.environ, "LC_ALL": "C"},
         )
     except (subprocess.SubprocessError, FileNotFoundError):
+        return None
+    if result.returncode != 0:
         return None
     lines = [
         line.strip()
@@ -2017,30 +2006,6 @@ def run_apt_upgrade(config: AgentConfig, command: dict[str, Any]) -> dict[str, A
     return {"status": status, "message": "APT upgrade completed\n" if status == "completed" else "APT upgrade failed\n", "returncode": upgrade["returncode"]}
 
 
-def mark_apt_no_updates(collector: SystemMetricsCollector) -> None:
-    now = time.time()
-    upgraded_at = iso_timestamp(now)
-    payload = {
-        "supported": True,
-        "upgradable_count": 0,
-        "checked_at": upgraded_at,
-        "last_upgraded_at": upgraded_at,
-    }
-    collector._apt_cache_checked_at = now
-    collector._apt_cache_count = 0
-    collector._state.set("apt", payload)
-    collector._state.set(
-        "apt_update",
-        {
-            "supported": True,
-            "checked_at": upgraded_at,
-            "last_upgraded_at": upgraded_at,
-            "upgradable_count": 0,
-            "updates_available": False,
-            "preview": "No packages are currently pending upgrade.\n",
-        },
-    )
-    LOGGER.info("APT update state cleared after successful upgrade")
 
 
 def is_recent_apt_check_available() -> bool:
@@ -2493,38 +2458,53 @@ def read_wireguard_endpoint(config: AgentConfig) -> str | None:
     return ", ".join(sorted(endpoints)) or None
 
 
+APT_HISTORY_DIR = Path("/var/log/apt")
+
+
 def read_last_apt_upgrade_at() -> str | None:
-    """Return the end timestamp of the latest real APT upgrade transaction."""
-    history_dir = Path("/var/log/apt")
-    if not history_dir.exists():
-        return None
-    history_paths = [history_dir / "history.log"]
-    history_paths.extend(sorted(history_dir.glob("history.log.*"), reverse=True))
-    for path in history_paths:
-        text = read_apt_history_text(path)
-        if not text:
-            continue
-        blocks = [block.strip() for block in text.split("\n\n") if block.strip()]
-        for block in reversed(blocks):
-            if "Upgrade:" not in block:
-                continue
-            for line in block.splitlines():
-                if not line.startswith("End-Date:"):
-                    continue
-                parsed = parse_apt_history_timestamp(line.partition(":")[2].strip())
-                if parsed:
-                    return parsed
-    return None
-
-
-def read_apt_history_text(path: Path) -> str | None:
+    """Compare transaction dates, not rotation suffixes or file timestamps."""
+    latest = None
     try:
-        if path.suffix == ".gz":
-            with gzip.open(path, "rt", encoding="utf8", errors="replace") as handle:
-                return handle.read()
-        return path.read_text(encoding="utf8", errors="replace")
+        paths = list(APT_HISTORY_DIR.iterdir())
     except OSError:
         return None
+    for path in paths:
+        if not re.fullmatch(r"history\.log(?:\.\d+)?(?:\.gz)?", path.name):
+            continue
+        try:
+            info = path.stat()
+            stamp = _latest_upgrade_in_log(path, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        except (OSError, EOFError, zlib.error):
+            continue
+        if stamp and (latest is None or stamp > latest):
+            latest = stamp
+    return latest
+
+
+@lru_cache(maxsize=32)
+def _latest_upgrade_in_log(path: Path, inode: int, size: int, mtime: int, ctime: int) -> str | None:
+    """Cache only parsed dates; file metadata invalidates entries on writes and rotation."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    latest = None
+    active = upgraded = failed = False
+    with opener(path, "rt", encoding="utf8", errors="replace") as handle:
+        for line in handle:
+            if line.startswith("Start-Date:"):
+                active = True
+                upgraded = failed = False
+            elif not line.strip():
+                active = False
+            elif active and line.startswith("Upgrade:"):
+                upgraded = upgraded or bool(line.partition(":")[2].strip())
+            elif active and line.startswith("Error:"):
+                failed = True
+            elif active and line.startswith("End-Date:"):
+                active = False
+                if upgraded and not failed:
+                    stamp = parse_apt_history_timestamp(line.partition(":")[2].strip())
+                    if stamp and (latest is None or stamp > latest):
+                        latest = stamp
+    return latest
 
 
 def parse_apt_history_timestamp(value: str) -> str | None:

@@ -30,6 +30,11 @@ with upgraded packages and no logged error. The agent checks local APT history
 results. Manual and unattended upgrades count; index refreshes and no-op upgrades
 do not. Without readable evidence the installed version is unknown.
 
+The regular APT check uses an unprivileged `apt-get -s upgrade` to count packages
+that the installer would upgrade. Packages not selected by APT (including phased
+updates) are reported separately. Only an explicit preview prepares the HA
+update entity; the daily check does not publish an installation offer.
+
 It is intentionally not a remote shell and does not accept arbitrary commands.
 
 ## Installation

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026.12.6
+
+- Count packages selected by apt-get upgrade using an unprivileged simulation. Report packages not selected, including phased updates, separately.
+- Use the same APT totals for scheduled checks, maintenance checks and explicit upgrade previews while preserving download and disk space estimates.
+
 ## 2026.12.5
 
 - Derive the installed APT version from the latest completed package upgrade in local APT history, including rotated and compressed logs.

@@ -51,7 +51,7 @@ from typing import Any
 from urllib import error, request
 from urllib.parse import urlparse
 
-AGENT_VERSION = "2026.12.5"
+AGENT_VERSION = "2026.12.6"
 DEFAULT_CONFIG_PATH = Path(os.environ.get("HOSTWATCH_CONFIG_PATH", "/etc/hostwatch/agent.json"))
 DEFAULT_STATE_PATH = Path(os.environ.get("HOSTWATCH_STATE_PATH", str(DEFAULT_CONFIG_PATH.with_suffix(".state.json"))))
 DEFAULT_SERVICE_NAME = os.environ.get("HOSTWATCH_SERVICE_NAME", "hostwatch-agent.service")
@@ -450,8 +450,6 @@ class SystemMetricsCollector:
         self._state = AgentStateStore()
         self._vpn_recovery = VpnRecoveryManager(config, self._state)
         self._previous_cpu: tuple[int, int] | None = None
-        self._apt_cache_checked_at = 0.0
-        self._apt_cache_count: int | None = None
         self._boot_time = self._read_boot_time()
 
     def collect(self) -> dict[str, Any]:
@@ -554,46 +552,31 @@ class SystemMetricsCollector:
                 },
             }
         cached = self._state.get("apt", {})
-        cached_checked_at = cached.get("checked_at")
         last_upgraded_at = read_last_apt_upgrade_at()
-        if cached.get("last_upgraded_at") != last_upgraded_at:
-            cached = {}
-            self._apt_cache_checked_at = 0.0
-        checked_epoch = parse_iso_timestamp(cached_checked_at) if isinstance(cached_checked_at, str) else 0.0
-        if cached and checked_epoch:
-            self._apt_cache_checked_at = checked_epoch
-            self._apt_cache_count = cached.get("upgradable_count")
-        if cached and not is_apt_check_due(cached_checked_at):
-            return {
-                "apt": cached,
-                "apt_update": self._collect_apt_update_snapshot(last_upgraded_at),
-            }
-        now = time.time()
-        if self._apt_cache_checked_at and not is_apt_check_due(iso_timestamp(self._apt_cache_checked_at)):
-            return {
-                "apt": {
-                    "supported": True,
-                    "upgradable_count": self._apt_cache_count,
-                    "checked_at": iso_timestamp(self._apt_cache_checked_at),
-                    "last_upgraded_at": last_upgraded_at,
-                }
-                ,
-                "apt_update": self._collect_apt_update_snapshot(last_upgraded_at),
-            }
-        self._apt_cache_count = count_upgradable_packages()
-        self._apt_cache_checked_at = now
+        if (
+            "not_upgraded_count" not in cached
+            or cached.get("last_upgraded_at") != last_upgraded_at
+            or is_apt_check_due(cached.get("checked_at"))
+        ):
+            counts, _ = simulate_apt_upgrade()
+            cached = self.record_apt_counts(counts, last_upgraded_at)
+        return {
+            "apt": cached,
+            "apt_update": self._collect_apt_update_snapshot(last_upgraded_at),
+        }
+
+    def record_apt_counts(self, counts: tuple[int, int] | None, last_upgraded_at: str | None) -> dict[str, Any]:
+        upgradable, not_upgraded = counts if counts is not None else (None, None)
         payload = {
             "supported": True,
-            "upgradable_count": self._apt_cache_count,
-            "checked_at": iso_timestamp(self._apt_cache_checked_at),
+            "upgradable_count": upgradable,
+            "not_upgraded_count": not_upgraded,
+            "checked_at": iso_timestamp(time.time()),
             "last_upgraded_at": last_upgraded_at,
         }
         self._state.set("apt", payload)
-        LOGGER.info("APT check completed: %s upgradable package(s)", self._apt_cache_count)
-        return {
-            "apt": payload,
-            "apt_update": self._collect_apt_update_snapshot(last_upgraded_at),
-        }
+        LOGGER.info("APT check: %s upgradable, %s not upgraded", upgradable, not_upgraded)
+        return payload
 
     def _collect_apt_update_snapshot(self, last_upgraded_at: str | None) -> dict[str, Any]:
         """Return the explicit APT update snapshot used by the HA update entity."""
@@ -1634,7 +1617,6 @@ def poll_commands(
     if command_type == "apt_upgrade":
         result = run_apt_upgrade(config, command)
         # Recount even after partial failures. A successful command can be a no-op.
-        collector._apt_cache_checked_at = 0.0
         collector._state.set("apt", {})
         if result["status"] == "completed":
             collector._state.set("apt_update", {})
@@ -1838,21 +1820,14 @@ def run_refresh_apt_check(
     send_command_event(config, command, "chunk", "running", "Refreshing APT package indexes\n")
     update = run_streamed_command(config, command, ["apt-get", "update"], timeout=600, env=env)
     if update["returncode"] != 0:
-        collector._apt_cache_checked_at = 0.0
         collector._state.set("apt", {})
         return {"status": "error", "message": "APT check failed during apt-get update\n", "returncode": update["returncode"]}
 
-    collector._apt_cache_checked_at = 0.0
-    collector._state.set("apt", {})
-    snapshot = collector.collect()
-    apt = snapshot["metrics"].get("updates", {}).get("apt", {})
-    send_command_event(
-        config,
-        command,
-        "chunk",
-        "running",
-        format_apt_upgradeable_output(apt.get("upgradable_count")),
-    )
+    counts, output = simulate_apt_upgrade()
+    collector.record_apt_counts(counts, read_last_apt_upgrade_at())
+    send_command_event(config, command, "chunk", "running", ensure_trailing_newline(output))
+    if counts is None:
+        return {"status": "error", "message": "APT upgrade simulation failed\n", "returncode": 1}
     return {"status": "completed", "message": "APT check refreshed\n", "returncode": 0}
 
 
@@ -1863,6 +1838,7 @@ def run_prepare_apt_update(
 ) -> dict[str, Any]:
     """Build an explicit APT update snapshot for the HA update entity."""
     env = os.environ.copy()
+    env["LC_ALL"] = "C"
     env["DEBIAN_FRONTEND"] = "noninteractive"
     send_command_event(config, command, "chunk", "running", "Refreshing APT package indexes\n")
     update = run_streamed_command(config, command, ["apt-get", "update"], timeout=600, env=env)
@@ -1887,21 +1863,12 @@ def run_prepare_apt_update(
                 "returncode": returncode,
             }
 
-    upgradable_count = parse_apt_preview_upgradable_count(preview_text)
-    if upgradable_count is None:
-        upgradable_count = count_upgradable_packages()
-    now = time.time()
-    checked_at = iso_timestamp(now)
+    counts = parse_apt_counts(preview_text)
+    if counts is None:
+        return {"status": "error", "message": "Cannot parse APT upgrade preview\n", "returncode": 1}
+    upgradable_count, _ = counts
     last_upgraded_at = read_last_apt_upgrade_at()
-    apt_payload = {
-        "supported": True,
-        "upgradable_count": upgradable_count,
-        "checked_at": checked_at,
-        "last_upgraded_at": last_upgraded_at,
-    }
-    collector._apt_cache_checked_at = now
-    collector._apt_cache_count = upgradable_count
-    collector._state.set("apt", apt_payload)
+    checked_at = collector.record_apt_counts(counts, last_upgraded_at)["checked_at"]
     collector._state.set(
         "apt_update",
         {
@@ -1909,7 +1876,7 @@ def run_prepare_apt_update(
             "checked_at": checked_at,
             "last_upgraded_at": last_upgraded_at,
             "upgradable_count": upgradable_count,
-            "updates_available": bool(isinstance(upgradable_count, int) and upgradable_count > 0),
+            "updates_available": upgradable_count > 0,
             "preview": ensure_trailing_newline(preview_text),
         },
     )
@@ -1917,67 +1884,34 @@ def run_prepare_apt_update(
     return {"status": "completed", "message": "APT update snapshot prepared\n", "returncode": 0}
 
 
-def format_apt_upgradeable_output(upgradable_count: int | None) -> str:
-    lines = [
-        "",
-        "APT upgradeable packages",
-        "------------------------",
-        f"Count: {upgradable_count if upgradable_count is not None else 'unknown'}",
-    ]
+def parse_apt_counts(output: str) -> tuple[int, int] | None:
+    match = re.search(
+        r"(?m)^(\d+)\s+upgraded,\s+\d+\s+newly installed,\s+\d+\s+to remove and\s+(\d+)\s+not upgraded\.",
+        output,
+    )
+    if not match:
+        return None
+    return int(match[1]), int(match[2])
+
+
+def simulate_apt_upgrade() -> tuple[tuple[int, int] | None, str]:
+    """Resolve the same plan as the installer without invoking the privileged helper."""
     try:
         result = subprocess.run(
-            ["apt", "list", "--upgradable"],
+            ["apt-get", "-s", "upgrade"],
             check=False,
             capture_output=True,
             text=True,
             timeout=30,
-        )
-    except (subprocess.SubprocessError, FileNotFoundError) as exc:
-        lines.append(f"Failed to list upgradable packages: {exc}")
-        return "\n".join(lines) + "\n"
-
-    package_lines = [
-        line.strip()
-        for line in result.stdout.splitlines()
-        if line.strip() and not line.startswith("Listing...")
-    ]
-    if not package_lines:
-        lines.append("No upgradable packages.")
-    else:
-        lines.extend(package_lines)
-    return "\n".join(lines) + "\n"
-
-
-def parse_apt_preview_upgradable_count(preview_text: str) -> int | None:
-    match = re.search(
-        r"(?m)^(\d+)\s+upgraded,\s+\d+\s+newly installed,\s+\d+\s+to remove and\s+\d+\s+not upgraded\.",
-        preview_text,
-    )
-    if not match:
-        return None
-    return int(match.group(1))
-
-
-def count_upgradable_packages() -> int | None:
-    try:
-        result = subprocess.run(
-            ["apt", "list", "--upgradable"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
             env={**os.environ, "LC_ALL": "C"},
         )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return None
-    if result.returncode != 0:
-        return None
-    lines = [
-        line.strip()
-        for line in result.stdout.splitlines()
-        if line.strip() and not line.startswith("Listing...")
-    ]
-    return len(lines)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return None, f"APT simulation failed: {exc}"
+    if result.returncode:
+        return None, merge_command_output(result.stdout, result.stderr)
+    # Keep package groups and totals, not the simulated dpkg transaction trace.
+    summary = re.split(r"(?m)^(?:Inst|Conf|Remv) ", result.stdout, maxsplit=1)[0].strip()
+    return parse_apt_counts(summary), summary
 
 
 def run_apt_upgrade(config: AgentConfig, command: dict[str, Any]) -> dict[str, Any]:
